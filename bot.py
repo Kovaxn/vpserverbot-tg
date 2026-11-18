@@ -704,10 +704,13 @@ class Monitor:
         rows = self.hist.q("SELECT req FROM sys WHERE ts >= ? AND req IS NOT NULL", time.time() - 86400)
         normal = median([r[0] for r in rows]) / 5 if len(rows) >= 60 else None
         rpm = req / 5
-        self.state("traffic:spike", normal is not None and rpm >= TRAFFIC_MIN_RPM and rpm >= TRAFFIC_SPIKE_X * max(normal, 1),
-                   f"📈 Traffic spike: {rpm:.0f} req/min (normal ~{normal or 0:.0f}). "
+        # Only count requests that were actually served (<400): scanner floods of 404s are noise,
+        # and fail2ban (nginx-scanner jail) bans them; a single-IP flood still alerts below.
+        served = tr.get("served", req) / 5
+        self.state("traffic:spike", normal is not None and served >= TRAFFIC_MIN_RPM and served >= TRAFFIC_SPIKE_X * max(normal, 1),
+                   f"📈 Traffic spike: {served:.0f} served req/min ({rpm:.0f} total, normal ~{normal or 0:.0f}). "
                    f"Top IP {tr.get('top_ip')} ({tr.get('top_ip_n')} in 5 min).",
-                   f"✅ Traffic back to normal ({rpm:.0f} req/min)")
+                   f"✅ Traffic back to normal ({served:.0f} served req/min)")
         flood = [tr["top_ip"]] if tr.get("top_ip") and tr["top_ip_n"] / 5 >= IP_FLOOD_RPM else []
         self.sync("flood", flood, lambda ip: f"🚨 Single IP hammering the server: {ip} → {tr['top_ip_n'] / 5:.0f} req/min.",
                   lambda m: "✅ Flood stopped: " + m.split(": ", 1)[-1].split(" →")[0])

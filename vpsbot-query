@@ -602,6 +602,7 @@ def traffic_summary(minutes=5):
     reqs = traffic(minutes)
     ip = top([r["ip"] for r in reqs], 1)
     return {"req": len(reqs), "err5": sum(r["status"] >= 500 for r in reqs),
+            "served": sum(r["status"] < 400 for r in reqs),
             "top_ip": ip[0][0] if ip else None, "top_ip_n": ip[0][1] if ip else 0}
 
 
