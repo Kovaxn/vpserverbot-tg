@@ -47,6 +47,10 @@ Upstream is `naffiziqbal/vpsbot-tg`; this working fork's `origin` is `Kovaxn/vps
   fields, token and `chat_id` require a real restart.
 - SSH checks share a bounded pool (`VPSBOT_SSH_SLOTS`, default 6, range 1–32; interactive commands
   get 2 slots); ControlMaster sockets live in `/var/lib/vpsbot/ssh` (0700).
+- Poll cadence is configurable in `/etc/vpsbot/config` (`CHECK_EVERY`, `SITES_EVERY`, `DOMAINS_EVERY`,
+  `TRAFFIC_EVERY`, `ANALYSIS_EVERY`); out-of-range values are clamped. nginx access-log parsing runs on
+  its own `check-traffic` collector call every `TRAFFIC_EVERY` (default 300 s), not on every check, so
+  the heaviest part is not repeated each minute; `sys.req`/`err5` stay NULL between traffic polls.
 - Outsider silence: unauthorized updates produce no visible reaction and no callback answer; one
   anonymized notice goes only to the work chat, aggregated by bounded `NoticeLedger`.
 - No HTTP metrics endpoint and no mutable remote install references.
@@ -112,6 +116,8 @@ README.md / README-CENTRAL.md — operator docs (English / Russian)
   `install-agent.sh`: `tests/test_instance_install.py` sources them to verify default and named paths.
 - Startup now calls `validate_cluster()`; bad thresholds or a huge `chat_id` must fail with a readable
   error, not a traceback.
+- The dead-man's heartbeat is sent once per monitor cycle; if `CHECK_EVERY` is raised above 240 s,
+  the healthchecks.io grace period must be raised too or it will page on healthy hosts.
 - Callback aliases are capped at 512; an expired `g:` alias reports “Button expired”. Keyboards are
   capped at 100 buttons (`TELEGRAM_BUTTON_LIMIT`) and the graph menu says when it truncates.
 - `/export` writes oldest rows first, max 10 000 rows, and neutralizes CSV formula prefixes.
@@ -127,14 +133,15 @@ README.md / README-CENTRAL.md — operator docs (English / Russian)
 
 **Recently completed:** full audit remediation — installer symlink/ownership safety, startup config
 validation, alert lifecycle fixes, collector TOCTOU/setpriv hardening, tests and docs (2026-11-30);
-`--instance NAME` parallel install support for hub + agent (2026-12-01).
+`--instance NAME` parallel install support for hub + agent (2026-12-01); configurable polling cadence
+with nginx traffic parsing on its own `check-traffic` cycle and batched `systemctl show` (2026-12-01).
 
 ---
 
 ## Commands
 
 ```bash
-# Full regression suite (177 tests at last run)
+# Full regression suite (185 tests at last run)
 python3 -m unittest discover -s tests -q
 
 # Config check (also run automatically at bot startup)

@@ -13,14 +13,32 @@
 #DAILY_HOUR=9
 #WEEKLY_DAY=0
 
-# Dead-man's switch: pinged every minute while the bot and its checks are healthy.
+# Dead-man's switch: pinged once per check cycle while the bot and its checks are healthy.
 # Create a free check at https://healthchecks.io (period 1 min, grace 5 min) and paste its ping URL;
 # it alerts you (email/Telegram) when the pings stop - i.e. when the server or the bot is down.
+# If you raise CHECK_EVERY above 240, raise that check's grace period too.
 #HEARTBEAT_URL=https://hc-ping.com/your-uuid
 
 # Hub only: how many collector calls may run in parallel (monitors share this pool;
 # Telegram commands have their own 2 slots). Default 6, min 1, max 32.
 #VPSBOT_SSH_SLOTS=6
+
+# Hub only: how often each server is polled, in seconds. Raise these on a weak host:
+# CHECK_EVERY is the main cycle; TRAFFIC_EVERY controls nginx access-log parsing, which is
+# the heaviest part of a check; ANALYSIS_EVERY covers disk forecasts and memory leaks.
+# Actual checks are clamped to sane ranges and jittered by ±5s.
+#CHECK_EVERY=60
+#SITES_EVERY=300
+#DOMAINS_EVERY=21600
+#TRAFFIC_EVERY=300
+#ANALYSIS_EVERY=600
+#
+# Low-power profile for a 1 vCPU host (~⅓ of the default polling work):
+#CHECK_EVERY=180
+#SITES_EVERY=600
+#TRAFFIC_EVERY=600
+#DOMAINS_EVERY=21600
+#ANALYSIS_EVERY=1200
 
 # Disk-full forecast: alert when the 72h trend fills the disk within this many days
 #DISK_FULL_DAYS=7

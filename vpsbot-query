@@ -346,17 +346,40 @@ def units():
         if dup in names and any(s in names for s in ("ssh", "sshd") if s != dup):
             names.remove(dup)
     out = {}
-    for u in names:
-        st, rs = "unknown", None
-        for line in sh(["systemctl", "show", u, "-p", "ActiveState", "-p", "NRestarts", "--no-pager"]).splitlines():
-            if line.startswith("ActiveState="):
-                st = line.split("=", 1)[1].strip() or "unknown"
-            elif line.startswith("NRestarts="):
+    # One `systemctl show` per batch instead of one process per unit: on a fleet polled every
+    # minute this removes dozens of process spawns per check.
+    by_id = {}
+    for i in range(0, len(names), 40):
+        chunk = names[i:i + 40]
+        cur = {}
+        for line in sh(["systemctl", "show", *chunk, "-p", "Id", "-p", "ActiveState", "-p", "NRestarts",
+                        "--no-pager"]).splitlines() + [""]:
+            if not line.strip():
+                uid = cur.pop("Id", "")
+                if uid:
+                    by_id[uid] = {"st": cur.get("ActiveState", "unknown"), "rs": cur.get("rs")}
+                cur = {}
+                continue
+            key, _, value = line.partition("=")
+            if key == "Id":
+                cur["Id"] = value.strip()
+            elif key == "ActiveState":
+                cur["ActiveState"] = value.strip() or "unknown"
+            elif key == "NRestarts":
                 try:
-                    rs = int(line.split("=", 1)[1])
+                    cur["rs"] = int(value)
                 except ValueError:
-                    rs = None                     # timers/sockets: no restart counter
-        out[u] = {"st": st, "rs": rs}
+                    cur["rs"] = None                  # timers/sockets: no restart counter
+
+    def resolved(name):
+        base = name[:-len(".service")] if name.endswith(".service") else name
+        for candidate in (name, base, base + ".service"):
+            if candidate in by_id:
+                return by_id[candidate]
+        return {"st": "unknown", "rs": None}
+
+    for u in names:
+        out[u] = resolved(u)
     return out
 
 
@@ -1384,7 +1407,6 @@ def cmd_check():
     d = disk()
     return json.dumps({
         "disk_used": d["used"], "disk_total": d["total"], "rx": rx, "tx": tx,
-        "traffic": traffic_summary(5) if access_logs() else None,
         "out_odd": outbound_odd(), "odd_procs": odd_processes(),
         "cpu": cpu_pct(), "mem": meminfo()["pct"], "disk": disk()["pct"], "load1": os.getloadavg()[0],
         "uptime": uptime_s(), "apps": pm2_apps(),
@@ -1399,6 +1421,11 @@ def cmd_check():
 
 def cmd_check_sites():
     return json.dumps({h: s for h, s in sites().items() if not s["elsewhere"]})
+
+
+def cmd_check_traffic():
+    # No nginx access logs -> empty object, so the hub keeps the traffic checks silent.
+    return json.dumps(traffic_summary(5) if access_logs() else {})
 
 
 def cmd_check_db():
@@ -1422,7 +1449,8 @@ COMMANDS = {
     "health": cmd_health, "apps": cmd_apps, "docker": cmd_docker, "sites": cmd_sites, "certs": cmd_certs,
     "logs": cmd_logs, "errors": cmd_errors, "top": cmd_top, "disk": cmd_disk, "net": cmd_net,
     "security": cmd_security, "backup": cmd_backup, "traffic": cmd_traffic, "db": cmd_db, "domains": cmd_domains,
-    "check": cmd_check, "check-sites": cmd_check_sites, "check-db": cmd_check_db, "check-domains": cmd_check_domains,
+    "check": cmd_check, "check-sites": cmd_check_sites, "check-db": cmd_check_db,
+    "check-domains": cmd_check_domains, "check-traffic": cmd_check_traffic,
     "baseline": cmd_baseline, "logs-list": lambda: " ".join(sorted(log_sources())),
 }
 

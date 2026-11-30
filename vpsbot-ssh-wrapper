@@ -37,7 +37,7 @@ esac
 
 [ "$#" -le 3 ] || die "too many arguments"
 case "${1-}" in
-  health|apps|docker|sites|certs|errors|top|disk|net|security|backup|traffic|db|domains|check|check-sites|check-db|check-domains|logs-list|logs)
+  health|apps|docker|sites|certs|errors|top|disk|net|security|backup|traffic|db|domains|check|check-sites|check-db|check-domains|check-traffic|logs-list|logs)
     ;;
   *) die "forbidden command: ${1-}" ;;
 esac

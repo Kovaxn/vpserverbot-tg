@@ -38,7 +38,9 @@ That's it — the bot says hello in Telegram. Send `/health`. (The installer alr
 integrity baseline; you don't need to run `baseline` after installing.)
 
 **Update:** re-run the same pinned command (or `sudo ./install.sh` from the checkout) — your token and
-settings are kept.
+settings are kept. Then re-run `install-agent.sh` on the monitored servers as well: this release adds the
+`check-traffic` collector command, and an old agent wrapper will reject it (traffic alerts stay silent
+instead of breaking other checks).
 **Uninstall:** from a checkout `sudo ./install.sh --uninstall`; for a remote install, reuse the same
 `REF`: `curl -fsSL "https://raw.githubusercontent.com/Kovaxn/vpserverbot-tg/$REF/install.sh" | sudo VPSBOT_REF="$REF" bash -s -- --uninstall`
 **Change token / chat:** `sudo vpsbot-setup`
@@ -122,7 +124,7 @@ Sections for things you don't run (Docker, PM2, nginx, fail2ban…) simply don't
 
 ## Alerts
 
-Checked every minute (sites and databases every 5). Each alert fires **once**, then a ✅ when it clears.
+Checked every minute by default (sites and databases every 5). Each alert fires **once**, then a ✅ when it clears.
 Alerts from one check arrive as **one message**, and symptoms are grouped under their cause: when nginx is down
 you get "nginx is failed → 12 sites affected", not 13 messages (same for Docker → containers, PM2 → apps).
 
@@ -175,7 +177,13 @@ and whether the installed `bot.py` matches `SHA256SUMS`.
 **Fleet scaling.** Background checks share a bounded SSH pool (`VPSBOT_SSH_SLOTS`, default 6, range 1–32);
 interactive commands use a separate 2-slot pool, so a busy fleet never starves `/health`. Checks are
 staggered with jitter. SSH ControlMaster sockets live in `/var/lib/vpsbot/ssh` (0700, bot-owned), which
-also drops connection overhead on each 1-minute poll.
+also drops connection overhead on each poll.
+
+**Polling cadence.** The hub checks every server once a minute by default. On a weak host (1 vCPU) raise the
+intervals in `/etc/vpsbot/config` — `CHECK_EVERY`, `TRAFFIC_EVERY` (nginx log parsing, the heaviest part),
+`SITES_EVERY`, `DOMAINS_EVERY`, `ANALYSIS_EVERY`; see the low-power profile in `config.example`. Invalid or
+out-of-range values are clamped, never used as a busy loop. If `CHECK_EVERY` goes above 240 s, raise the
+healthchecks.io grace period to match, because the dead-man's switch pings once per check.
 
 Everything is auto-detected: PM2 users (only those with a running PM2 daemon — the bot never starts one),
 enabled services (nginx, Docker, SSH, cron, fail2ban, databases, `certbot.timer`, `pm2-*`), Docker,

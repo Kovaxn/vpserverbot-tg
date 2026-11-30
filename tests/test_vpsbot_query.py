@@ -478,5 +478,66 @@ class RedactionTests(HelperTestCase):
         self.assertTrue(0 < fake.read_sizes[-1] <= 401)
 
 
+class TrafficAndUnitsTests(HelperTestCase):
+    def test_cmd_check_no_longer_parses_access_logs(self):
+        def boom(*_a, **_k):
+            raise AssertionError("cmd_check must not parse nginx logs")
+        with mock.patch.object(self.m, "integrity", return_value={"files": [], "ports": []}), \
+                mock.patch.object(self.m, "backup_files", return_value=[]), \
+                mock.patch.object(self.m, "net_bytes", return_value=(0, 0)), \
+                mock.patch.object(self.m, "disk", return_value={"used": 0, "total": 0, "pct": 0}), \
+                mock.patch.object(self.m, "outbound_odd", return_value=[]), \
+                mock.patch.object(self.m, "odd_processes", return_value=[]), \
+                mock.patch.object(self.m, "cpu_pct", return_value=0), \
+                mock.patch.object(self.m, "meminfo", return_value={"pct": 0}), \
+                mock.patch.object(self.m.os, "getloadavg", return_value=(0.0, 0.0, 0.0)), \
+                mock.patch.object(self.m, "uptime_s", return_value=0), \
+                mock.patch.object(self.m, "pm2_apps", return_value={}), \
+                mock.patch.object(self.m, "containers", return_value={}), \
+                mock.patch.object(self.m, "units", return_value={}), \
+                mock.patch.object(self.m, "blocked_out_packets", return_value=0), \
+                mock.patch.object(self.m, "preload", return_value=""), \
+                mock.patch.object(self.m, "tmp_exec_files", return_value=[]), \
+                mock.patch.object(self.m, "ssh_new_logins", return_value=[]), \
+                mock.patch.object(self.m, "cert_list", return_value=[]), \
+                mock.patch.object(self.m, "traffic_summary", side_effect=boom):
+            payload = json.loads(self.m.cmd_check())
+        self.assertNotIn("traffic", payload)
+        self.assertIn("integrity", payload)
+
+    def test_cmd_check_traffic_is_empty_without_nginx(self):
+        with mock.patch.object(self.m, "access_logs", return_value=[]):
+            self.assertEqual(json.loads(self.m.cmd_check_traffic()), {})
+
+    def test_cmd_check_traffic_returns_the_five_minute_summary(self):
+        summary = {"req": 42, "err5": 1, "served": 40, "top_ip": "203.0.113.9", "top_ip_n": 9}
+        with mock.patch.object(self.m, "access_logs", return_value=["/var/log/nginx/access.log"]), \
+                mock.patch.object(self.m, "traffic_summary", return_value=summary):
+            self.assertEqual(json.loads(self.m.cmd_check_traffic()), summary)
+
+    def test_units_batches_systemctl_show(self):
+        self.m.UNIT_CANDIDATES = ["nginx"]
+        self.m.EXTRA_UNITS = ["missing"]
+        show_calls = []
+
+        def fake_sh(cmd, timeout=20):
+            if cmd[:2] == ["systemctl", "list-unit-files"]:
+                return "nginx.service enabled\npm2-app.service enabled\n"
+            if cmd[:2] == ["systemctl", "show"]:
+                show_calls.append(cmd)
+                properties = {"-p", "Id", "ActiveState", "NRestarts", "--no-pager"}
+                units = [a for a in cmd[2:] if a not in properties and a != "missing"]
+                return "\n".join(f"Id={u if '.' in u else u + '.service'}\n"
+                                 f"ActiveState=active\nNRestarts=4\n" for u in units)
+            return ""
+
+        with mock.patch.object(self.m, "sh", side_effect=fake_sh):
+            out = self.m.units()
+        self.assertEqual(out["nginx"], {"st": "active", "rs": 4})
+        self.assertEqual(out["pm2-app"], {"st": "active", "rs": 4})
+        self.assertEqual(out["missing"], {"st": "unknown", "rs": None})
+        self.assertEqual(len(show_calls), 1)          # three units, one systemctl process
+
+
 if __name__ == "__main__":
     unittest.main()

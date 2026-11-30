@@ -526,7 +526,18 @@ class ConfigTests(unittest.TestCase):
         self.addCleanup(os.unlink, f.name)
         return f.name
 
-    def test_valid_cluster_config_passes_validation(self):
+    def test_cadence_reads_env_and_clamps(self):
+        cases = [("180", 180), ("1", 30), ("999999", 3600), ("garbage", 60)]
+        for raw, expected in cases:
+            with mock.patch.dict(os.environ, {"CHECK_EVERY": raw}):
+                self.assertEqual(self.bot._cadence("CHECK_EVERY", 60, 30, 3600), expected)
+
+    def test_cadence_falls_back_to_the_config_file(self):
+        with mock.patch.dict(os.environ, {"SITES_EVERY": ""}), \
+                mock.patch.object(self.bot, "_file_mapping", return_value={"sites_every": "900"}):
+            self.assertEqual(self.bot._cadence("SITES_EVERY", 300, 60, 86400), 900)
+
+
         path = self.write_conf("[bot]\ntoken = t\nchat_id = 1\nallowed_users = 2, 3\n\n"
                                "[ssh]\nport = 22\n\n[server:hub]\ntype = local\n")
         self.assertEqual(self.bot.validate_cluster(path), [])
@@ -1022,6 +1033,47 @@ class AlertLifecycleTests(unittest.TestCase):
             self.m.check()
         self.assertEqual(send.call_count, 1)
         self.assertIn("unreachable", send.call_args.args[0])
+
+    def full_check_payload(self):
+        return {"rx": 1, "tx": 1, "cpu": 1, "mem": 1, "disk": 1, "disk_used": 1, "disk_total": 1,
+                "load1": 0.1, "uptime": 100, "apps": {}, "docker": {}, "units": {}, "integrity": [],
+                "new_ports": [], "preload": "", "tmp_exec": [], "blocked_out": 0, "ssh_logins": [],
+                "certs_low": [], "backup_age_h": None, "out_odd": [], "odd_procs": []}
+
+    def test_traffic_polls_on_its_own_cadence_and_retries_failures(self):
+        node = fake_node("web1")
+        m = self.bot.Monitor(node, self.hist, self.bot.thresholds_for(node), 0)
+        summary = {"req": 7, "err5": 1, "served": 7, "top_ip": None, "top_ip_n": 0}
+        with mock.patch.object(self.bot, "query_json", return_value=(summary, None)) as q:
+            self.assertEqual(m._refresh_traffic(1000), summary)
+            q.assert_called_once_with(node, "check-traffic", timeout=node.timeout)
+        m.last_traffic = 0
+        with mock.patch.object(self.bot, "query_json", return_value=(None, "boom")):
+            self.assertIsNone(m._refresh_traffic(1000))
+        self.assertEqual(m.last_traffic, 0)      # a failed poll is retried on the next cycle
+
+    def test_sys_rows_do_not_repeat_a_stale_traffic_count(self):
+        node = fake_node("web1")
+        m = self.bot.Monitor(node, self.hist, self.bot.thresholds_for(node), 0)
+        m.T["daily_hour"] = -1                   # never fire the daily report from a unit test
+        summary = {"req": 7, "err5": 0, "served": 7, "top_ip": None, "top_ip_n": 0}
+
+        def fake(node_, *args, **kwargs):
+            if args[0] == "check":
+                return self.full_check_payload(), None
+            if args[0] == "check-traffic":
+                return summary, None
+            return None, "unexpected"
+
+        with mock.patch.object(self.bot, "query_json", side_effect=fake), \
+                mock.patch.object(m, "check_sites"), mock.patch.object(m, "check_dbs"), \
+                mock.patch.object(m, "check_disk_forecast"), mock.patch.object(m, "check_leaks"), \
+                mock.patch.object(m, "check_domains"):
+            self.assertTrue(m.check())
+            self.assertTrue(m.check())
+        req = [r[0] for r in self.hist.q("SELECT req FROM sys ORDER BY rowid")]
+        self.assertEqual(req.count(7), 1)        # only the cycle that actually parsed logs
+        self.assertGreaterEqual(req.count(None), 1)
 
     def test_ack_accepts_hash_prefixed_id_from_alerts_command(self):
         ident = self.m.raise_("cpu", "hot")

@@ -29,6 +29,11 @@ class WrapperTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(args, "<-n>\n</usr/local/sbin/vpsbot-query>\n<logs>\n<web1>\n<30>\n")
 
+    def test_check_traffic_is_allowlisted_for_the_hub(self):
+        proc, args = self.invoke(f"{PREFIX} check-traffic")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(args, "<-n>\n</usr/local/sbin/vpsbot-query>\n<check-traffic>\n")
+
     def test_arbitrary_command_is_rejected(self):
         proc, _ = self.invoke("sudo -n /bin/sh -c id")
         self.assertEqual(proc.returncode, 126)

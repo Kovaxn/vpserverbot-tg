@@ -454,9 +454,28 @@ else:
     HAS_BACKUP = bool(os.environ.get("BACKUP_LOG") or os.environ.get("BACKUP_GLOB"))
 
 API = f"https://api.telegram.org/bot{TOKEN}/"
-CHECK_EVERY = 60
-SITES_EVERY = 300
-DOMAINS_EVERY = 6 * 3600
+
+
+def _cadence(name, default, low, high):
+    """Interval in seconds from the environment or /etc/vpsbot/config (systemd EnvironmentFile).
+
+    Out-of-range or unparsable values fall back to the clamp/default so a typo can never
+    disable monitoring or turn the poll loop into a busy loop.
+    """
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        raw = _file_mapping(LEGACY_CONFIG).get(name.lower())
+    try:
+        return max(low, min(high, int(raw)))
+    except (TypeError, ValueError):
+        return default
+
+
+CHECK_EVERY = _cadence("CHECK_EVERY", 60, 30, 3600)
+SITES_EVERY = _cadence("SITES_EVERY", 300, 60, 86400)
+DOMAINS_EVERY = _cadence("DOMAINS_EVERY", 6 * 3600, 600, 7 * 86400)
+TRAFFIC_EVERY = _cadence("TRAFFIC_EVERY", 300, 60, 3600)
+ANALYSIS_EVERY = _cadence("ANALYSIS_EVERY", 600, 60, 86400)
 POLL_STALE = 300          # no successful getUpdates for this long -> exit, systemd restarts us
 MB = 1024 ** 2
 EXPORT_RANGES = {"1h": 3600, "24h": 86400, "7d": 7 * 86400, "30d": 30 * 86400}
@@ -1416,7 +1435,7 @@ def graph(hist, metric, rng="24h", node=None):
     series = clean_series(series)
     main = series[0] if series else []
     if len(main) < 2:
-        return None, f"Not enough history for {metric} yet (collected every minute; sites/DBs every 5)."
+        return None, f"Not enough history for {metric} yet (metrics are collected periodically; sites/DBs less often)."
     if len(series) == 1:
         v = [x[1] for x in main]
         caption = (f"📈 <b>{html.escape(title)}</b> · last {shown_range}\n"
@@ -1501,6 +1520,7 @@ class Monitor:
         self.last_sites = 0
         self.last_domains = 0
         self.last_analysis = 0
+        self.last_traffic = 0      # set by _refresh_traffic; traffic is polled on its own cadence
         self.last_daily = None
         self.last_weekly = None
         self.fail = 0             # consecutive failed checks -> "unreachable" alert
@@ -1739,9 +1759,15 @@ class Monitor:
         rx_rate = tx_rate = None
         if p and dt_s and d["rx"] >= p["rx"] and d["tx"] >= p["tx"]:
             rx_rate, tx_rate = (d["rx"] - p["rx"]) / dt_s, (d["tx"] - p["tx"]) / dt_s
-        tr = d.get("traffic") or {}
+        # nginx log parsing is by far the most expensive part of a check, so it runs on its
+        # own slower cadence; rows between polls carry NULL and never repeat a stale count.
+        traffic = self._refresh_traffic(now)
+        fresh_traffic = traffic is not None
+        tr = traffic or {}
         self.hist.add("sys", [(int(now), self.node.alias, d["cpu"], d["mem"], d["disk"], d["disk_used"],
-                               d["disk_total"], d["load1"], rx_rate, tx_rate, tr.get("req"), tr.get("err5"))])
+                               d["disk_total"], d["load1"], rx_rate, tx_rate,
+                               tr.get("req") if fresh_traffic else None,
+                               tr.get("err5") if fresh_traffic else None)])
         self.hist.add("app", [(int(now), self.node.alias, n, a.get("mem", 0), a.get("restarts", 0),
                                int(a["status"] == "online")) for n, a in d["apps"].items()])
 
@@ -1795,7 +1821,8 @@ class Monitor:
                   lambda i: f"🚨 Process running from a deleted or tmp binary: {i}\n"
                             "(a deleted binary can also just mean a service wasn't restarted after an upgrade)",
                   lambda m: "✅ Process gone: " + m.split(": ", 1)[-1].split("\n")[0])
-        self.check_traffic(tr)
+        if fresh_traffic:
+            self.check_traffic(tr)
         self.check_net(tx_rate)
 
         if p and d["blocked_out"] > p["blocked_out"]:
@@ -1816,7 +1843,7 @@ class Monitor:
             self.last_sites = now
             self.check_sites()
             self.check_dbs()
-        if now - self.last_analysis >= 600:
+        if now - self.last_analysis >= ANALYSIS_EVERY:
             self.last_analysis = now
             self.check_disk_forecast()
             self.check_leaks(d)
@@ -1869,6 +1896,17 @@ class Monitor:
                 self.notify(f"🔁 Service {u} restarted (↺{rs} automatic restarts).",
                             alert_buttons(f"scrash:{u}", self.node), f"restart:{u}")
 
+    def _refresh_traffic(self, now):
+        """Poll nginx traffic on its own cadence. None = not due or the collector failed."""
+        if now - self.last_traffic < TRAFFIC_EVERY:
+            return None
+        tr, err = query_json(self.node, "check-traffic", timeout=self.node.timeout)
+        if not isinstance(tr, dict):
+            log(f"{self.node.alias}: traffic check failed ({err or 'bad payload'})")
+            return None                     # retry on the next cycle instead of caching a partial answer
+        self.last_traffic = now
+        return tr
+
     def check_traffic(self, tr):
         if not tr:
             return
@@ -1878,7 +1916,9 @@ class Monitor:
                    "✅ 5xx errors back to normal")
         rows = self.hist.q("SELECT req FROM sys WHERE node = ? AND ts >= ? AND req IS NOT NULL",
                            self.node.alias, time.time() - 86400)
-        normal = median([r[0] for r in rows]) / 5 if len(rows) >= 60 else None
+        # Aim for roughly one hour of samples whatever the traffic cadence is.
+        mine = max(3, min(60, 3600 // max(TRAFFIC_EVERY, 1)))
+        normal = median([r[0] for r in rows]) / 5 if len(rows) >= mine else None
         rpm = req / 5
         # Only count requests that were actually served (<400): scanner floods of 404s are noise,
         # and fail2ban (nginx-scanner jail) bans them; a single-IP flood still alerts below.
@@ -1897,13 +1937,15 @@ class Monitor:
             return
         rows = self.hist.q("SELECT tx_rate FROM sys WHERE node = ? AND ts >= ? AND tx_rate IS NOT NULL ORDER BY ts",
                            self.node.alias, time.time() - 86400)
-        if len(rows) < 120:
+        # About two hours of samples, whatever CHECK_EVERY is.
+        if len(rows) < max(5, 7200 // max(CHECK_EVERY, 1)):
             return
         recent = [r[0] for r in rows[-5:]]
+        span_min = max(1, round(5 * CHECK_EVERY / 60))
         per_min = sum(recent) / len(recent) * 60
         normal = median([r[0] for r in rows]) * 60
         self.state("net:tx", min(recent) * 60 >= self.T["net_tx_mb"] * MB and per_min >= self.T["net_spike_x"] * max(normal, 1),
-                   f"📤 Unusual outbound traffic: {fmt_bytes(per_min)}B/min for 5+ min (normal ~{fmt_bytes(normal)}B/min). "
+                   f"📤 Unusual outbound traffic: {fmt_bytes(per_min)}B/min for {span_min}+ min (normal ~{fmt_bytes(normal)}B/min). "
                    "Backup upload, or data leaving the server?",
                    f"✅ Outbound traffic back to normal ({fmt_bytes(per_min)}B/min)")
 
@@ -2074,9 +2116,13 @@ def week_report(hist, node=None):
             lines.append(f"Disk {'+' if disk[-1][0] >= disk[0][0] else ''}{fmt_bytes(disk[-1][0] - disk[0][0])}B this week")
         if net[0] is not None:
             lines.append(f"Network ↓ {fmt_bytes(net[0])}B · ↑ {fmt_bytes(net[1])}B")
-        if s[4] is not None:      # each row covers 5 min, sampled every minute
-            lines.append(f"Requests ~{s[4] / 5:,.0f} · 5xx ~{(s[5] or 0) / 5:,.0f}")
-        lines.append(f"<i>{100 * s[6] / (7 * 1440):.0f}% of the week monitored</i>")
+        if s[4] is not None:      # one traffic poll covers 5 min of logs
+            # <300 s: the 5-minute windows overlap, so each request is counted several times;
+            # >300 s: only a share of the week is sampled and the rest is extrapolated.
+            scale = TRAFFIC_EVERY / 300
+            lines.append(f"Requests ~{s[4] * scale:,.0f} · 5xx ~{(s[5] or 0) * scale:,.0f}")
+        monitored = s[6] * CHECK_EVERY / 60      # each sys row is one check
+        lines.append(f"<i>{100 * monitored / (7 * 1440):.0f}% of the week monitored</i>")
     sites = hist.q("SELECT host, AVG(ok), AVG(ms), COUNT(*) FROM site WHERE node = ? AND ts >= ? "
                    "GROUP BY host ORDER BY AVG(ok), host", node, t0)
     if sites:
@@ -2708,6 +2754,9 @@ def main():
     if not me:
         sys.exit("cannot reach Telegram / bad token")
     log(f"started as @{me['username']} watching: {', '.join(n.alias for n in NODES)}")
+    if HEARTBEAT_URL and CHECK_EVERY > 240:
+        log(f"HEARTBEAT_URL is set but CHECK_EVERY={CHECK_EVERY}s: the hub pings at most once per check; "
+            f"raise the healthchecks.io grace period above {CHECK_EVERY // 60 + 1} min or lower CHECK_EVERY")
     tg("setMyCommands", {"commands": [{"command": c, "description": d[:256]} for c, d in public_commands()]})
 
     signal.signal(signal.SIGHUP, request_reload)   # systemctl reload vpsbot — safe settings only
