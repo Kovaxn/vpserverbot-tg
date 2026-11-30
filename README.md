@@ -10,15 +10,15 @@ One command to install, one token to paste. No dependencies beyond Python 3.8+.
 Recommended — install from a local checkout (the installer verifies `SHA256SUMS`):
 
 ```bash
-git clone https://github.com/naffiziqbal/vpsbot-tg && sudo ./vpsbot-tg/install.sh
+git clone https://github.com/Kovaxn/vpserverbot-tg && sudo ./vpsbot-tg/install.sh
 ```
 
 For a remote install, pin an **immutable** commit/tag; mutable branches such as `main` are refused.
-Before running it, replace the example repository URL below with your own fork/release URL:
+The examples below point at this fork; replace the repository URL if you publish your own fork:
 
 ```bash
 REF=<full-40-char-commit-sha-or-vX.Y.Z-tag>   # e.g. v1.0.0
-curl -fsSL "https://raw.githubusercontent.com/naffiziqbal/vpsbot-tg/$REF/install.sh" \
+curl -fsSL "https://raw.githubusercontent.com/Kovaxn/vpserverbot-tg/$REF/install.sh" \
   | sudo VPSBOT_REF="$REF" bash
 ```
 
@@ -39,7 +39,7 @@ integrity baseline; you don't need to run `baseline` after installing.)
 **Update:** re-run the same pinned command (or `sudo ./install.sh` from the checkout) — your token and
 settings are kept.
 **Uninstall:** from a checkout `sudo ./install.sh --uninstall`; for a remote install, reuse the same
-`REF`: `curl -fsSL "https://raw.githubusercontent.com/naffiziqbal/vpsbot-tg/$REF/install.sh" | sudo VPSBOT_REF="$REF" bash -s -- --uninstall`
+`REF`: `curl -fsSL "https://raw.githubusercontent.com/Kovaxn/vpserverbot-tg/$REF/install.sh" | sudo VPSBOT_REF="$REF" bash -s -- --uninstall`
 **Change token / chat:** `sudo vpsbot-setup`
 
 Requirements: Linux with systemd, `sudo`, Python ≥ 3.8 (installed automatically via apt/dnf if missing).
