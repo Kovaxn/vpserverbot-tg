@@ -352,6 +352,29 @@ healthchecks.io (period 1 min, grace 5 min): бот пингует его каж
   агент, сначала удаляйте хаб: `install-agent.sh --uninstall` откажется, чтобы не
   сломать `vpsbot.service`.
 
+### Параллельная тестовая установка (`--instance`)
+
+Если на том же хосте уже стоит другой `vpsbot` (например, апстрим), этот форк можно
+поставить рядом с суффиксом — пути, пользователь, sudo-правила и юнит будут отдельными:
+
+```bash
+sudo bash install.sh --instance test     # /opt/vpsbot-test, /etc/vpsbot-test, vpsbot-test.service
+sudo vpsbot-setup-test                   # токен → /etc/vpsbot-test/env
+sudo vpsbot-check-config-test && sudo systemctl status vpsbot-test
+```
+
+Наблюдаемые серверы получают агентскую часть с тем же именем:
+
+```bash
+sudo bash install-agent.sh --instance test \
+  --key-file /var/lib/vpsbot-test/keys/id_ed25519.pub --hub-ip <IP хаба>
+```
+
+Пользователь экземпляра — `vpsbot-test`; подсказка после установки агента уже содержит
+`user = vpsbot-test` для `cluster.conf`. `--uninstall --instance test` удаляет только этот
+экземпляр и не касается установки по умолчанию. Допустимые имена: `[a-z][a-z0-9-]{0,15}`,
+имя `agent` зарезервировано. Экземплярам нужны **разные токены Telegram**.
+
 ## 9. Troubleshooting
 
 | Симптом | Причина / что делать |

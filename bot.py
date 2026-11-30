@@ -53,13 +53,21 @@ def redact(text):
 
 
 # ---------- configuration (one file: /etc/vpsbot/cluster.conf) ----------
+# VPSBOT_ETC points at /etc/vpsbot for the default install and /etc/vpsbot-NAME for
+# a parallel instance; the systemd unit sets it, and --check-config inherits it too.
 
-CLUSTER_FILE = os.environ.get("VPSBOT_CLUSTER") or "/etc/vpsbot/cluster.conf"
+ETC_DIR = (os.environ.get("VPSBOT_ETC") or "/etc/vpsbot").rstrip("/") or "/etc/vpsbot"
+ENV_FILE = os.path.join(ETC_DIR, "env")
+LEGACY_CONFIG = os.path.join(ETC_DIR, "config")
+CLUSTER_FILE = os.environ.get("VPSBOT_CLUSTER") or os.path.join(ETC_DIR, "cluster.conf")
 STATE_DIR = os.environ.get("STATE_DIRECTORY") or "/var/lib/vpsbot"
 KNOWN_HOSTS = os.path.join(STATE_DIR, "known_hosts")
 DB_FILE = os.path.join(STATE_DIR, "history.db")
 SSH_SOCKET_DIR = os.path.join(STATE_DIR, "ssh")   # ControlMaster sockets, 0700, bot-owned
-HELPER = "/usr/local/sbin/vpsbot-query"
+HELPER = os.environ.get("VPSBOT_HELPER") or "/usr/local/sbin/vpsbot-query"
+BOT_USER = os.environ.get("VPSBOT_USER") or "vpsbot"
+SERVICE_NAME = os.environ.get("VPSBOT_SERVICE") or "vpsbot"
+SETUP_NAME = os.path.basename(HELPER).replace("vpsbot-query", "vpsbot-setup", 1)
 BOT_FILE = os.path.abspath(__file__)
 SUMS_FILE = os.path.join(os.path.dirname(BOT_FILE), "SHA256SUMS")
 START_MONOTONIC = time.monotonic()
@@ -126,7 +134,7 @@ def is_admin(uid=None):
 
 
 def apply_roles(b, owner):
-    """Resolve [bot] roles from config, process env and /etc/vpsbot/env."""
+    """Resolve [bot] roles from config, process env and $ETC_DIR/env."""
     global ALLOWED_USERS, ADMINS, VIEWERS, ROLES_CONFIGURED
     allowed, admins, viewers, configured = _resolve_roles(
         _id_set(_setting(b, "allowed_users")), _id_set(_setting(b, "admins")),
@@ -185,8 +193,8 @@ THRESHOLD_BOUNDS = {
 
 
 def _setting(b, name):
-    """Config > process env > /etc/vpsbot/env (systemd's EnvironmentFile, invisible to sudo CLI)."""
-    envfile = _file_mapping("/etc/vpsbot/env")
+    """Config > process env > $ETC_DIR/env (systemd's EnvironmentFile, invisible to sudo CLI)."""
+    envfile = _file_mapping(ENV_FILE)
     for source in (b.get(name), b.get("vpsbot_" + name), os.environ.get(name.upper()),
                    os.environ.get("VPSBOT_" + name.upper()), envfile.get(name.lower()),
                    envfile.get("vpsbot_" + name.lower())):
@@ -232,7 +240,7 @@ def _parse_cluster(path):
 
     d = sec("ssh")
     try:
-        defaults = {"user": (d.get("user") or "vpsbot").strip(),
+        defaults = {"user": (d.get("user") or BOT_USER).strip(),
                     "port": str(int((d.get("port") or 22))),
                     "key": (d.get("key") or "").strip(),
                     "helper": (d.get("helper") or HELPER).strip(),
@@ -318,7 +326,7 @@ def validate_cluster(path):
     if chat is not None and (chat == 0 or abs(chat) >= 2 ** 63):
         errors.append(f"{path}: [bot] chat_id must be a non-zero Telegram id")
     if not token:
-        errors.append(f"{path}: [bot] token is missing (token = / VPSBOT_TOKEN / /etc/vpsbot/env)")
+        errors.append(f"{path}: [bot] token is missing (token = / VPSBOT_TOKEN / {ENV_FILE})")
     for key, raw in (("allowed_users", allowed_raw), ("admins", _setting(b, "admins")),
                      ("viewers", _setting(b, "viewers"))):
         for item in re.split(r"[,\s]+", raw):
@@ -399,14 +407,14 @@ def load_config():
             bot, nodes = _parse_cluster(CLUSTER_FILE)
         except configparser.Error as e:
             sys.exit(f"{CLUSTER_FILE}: {e}")
-        # env stays as a fallback for token/chat (vpsbot-setup writes /etc/vpsbot/env)
+        # env stays as a fallback for token/chat (vpsbot-setup writes $ETC_DIR/env)
         if not bot.get("token"):
             bot["token"] = os.environ.get("VPSBOT_TOKEN", "")
         if not bot.get("chat_id"):
             env_chat = os.environ.get("VPSBOT_CHAT_ID", "")
             bot["chat_id"] = int(env_chat) if env_chat.strip().lstrip("-").isdigit() else 0
-        # old single-host setups kept their thresholds in /etc/vpsbot/config: use them as a fallback
-        legacy = _file_mapping("/etc/vpsbot/config")
+        # old single-host setups kept their thresholds in $ETC_DIR/config: use them as a fallback
+        legacy = _file_mapping(LEGACY_CONFIG)
         for key, value in _thresholds_from_mapping(
                 lambda k: legacy.get(k) or os.environ.get(k.upper())).items():
             T_GLOBAL.setdefault(key, value)
@@ -414,7 +422,7 @@ def load_config():
         return bot, nodes
     # legacy single-host mode: original environment variables, one local node
     if not os.environ.get("VPSBOT_TOKEN") or not os.environ.get("VPSBOT_CHAT_ID"):
-        sys.exit("no configuration: create /etc/vpsbot/cluster.conf or set VPSBOT_TOKEN + VPSBOT_CHAT_ID")
+        sys.exit(f"no configuration: create {CLUSTER_FILE} or set VPSBOT_TOKEN + VPSBOT_CHAT_ID")
     T_GLOBAL.update(_thresholds_from_mapping(lambda k: os.environ.get(k.upper())))
     apply_roles({}, int(os.environ["VPSBOT_CHAT_ID"]))
     n = Node()
@@ -428,7 +436,7 @@ DEFAULT_ALIAS = NODES[0].alias
 TOKEN = _cfg["token"]
 CHAT_ID = int(_cfg["chat_id"])
 if not TOKEN or not CHAT_ID:
-    sys.exit("no token/chat_id: set [bot] token = and chat_id = in cluster.conf, or run vpsbot-setup")
+    sys.exit(f"no token/chat_id: set [bot] token = and chat_id = in cluster.conf, or run {SETUP_NAME}")
 
 # per-server threshold overrides read from the same file (kept by _parse_cluster in T_OVERRIDE)
 HEARTBEAT_URL = ""
@@ -555,7 +563,7 @@ def _config_snapshot(path):
             return str(fallback)
 
     defaults = {
-        "user": (d.get("user") or "vpsbot").strip(),
+        "user": (d.get("user") or BOT_USER).strip(),
         "port": port(d.get("port") or 22, 22),
         "key": (d.get("key") or "").strip(),
         "helper": (d.get("helper") or HELPER).strip(),
@@ -612,15 +620,15 @@ def reload_config(path=None):
         return f"⚠️ Reload refused, config unchanged: {redact(str(e))}"
     current = [n.alias.lower() for n in NODES]
     if [a.lower() for a in snap["aliases"]] != current:
-        return "⚠️ Reload refused: server list changed — restart vpsbot to start/stop monitor threads"
+        return f"⚠️ Reload refused: server list changed — restart {SERVICE_NAME} to start/stop monitor threads"
     if snap["nodes"] != [_node_identity(n) for n in NODES]:
-        return "⚠️ Reload refused: server host/key/port/helper settings changed — restart vpsbot to rebuild connections"
+        return f"⚠️ Reload refused: server host/key/port/helper settings changed — restart {SERVICE_NAME} to rebuild connections"
     if snap["token"] != TOKEN or snap["chat"] != CHAT_ID:
-        return "⚠️ Reload refused: token/chat_id changed — restart vpsbot to rebuild the Telegram API client"
+        return f"⚠️ Reload refused: token/chat_id changed — restart {SERVICE_NAME} to rebuild the Telegram API client"
 
     T_GLOBAL.clear()
     T_GLOBAL.update(snap["thresholds"])
-    legacy = _file_mapping("/etc/vpsbot/config")
+    legacy = _file_mapping(LEGACY_CONFIG)
     for key, value in _thresholds_from_mapping(lambda k: legacy.get(k) or os.environ.get(k.upper())).items():
         T_GLOBAL.setdefault(key, value)
     T_OVERRIDE.clear()
@@ -1769,7 +1777,7 @@ class Monitor:
                 self.clear(k, "✅ Watched files changed again")
             self.raise_(key, "🚨 Watched system files changed (cron/systemd/ssh/sudoers/profile…):\n"
                         + "\n".join(d["integrity"][:25])
-                        + "\n\nIf this was you: sudo vpsbot-query baseline")
+                        + f"\n\nIf this was you: sudo {os.path.basename(HELPER)} baseline")
         else:
             with self.lock:
                 stale = [k for k in self.active if k.startswith("integrity:")]

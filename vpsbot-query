@@ -3,7 +3,8 @@
 
 The bot runs as the unprivileged `vpsbot` user and may only run this file via sudo.
 Every command and argument is validated against a fixed allowlist; nothing here
-changes system state except its own baseline/cursor files in /var/lib/vpsbot-query.
+changes system state except its own baseline/cursor files in /var/lib/vpsbot-query
+(``vpsbot-query-NAME`` uses /var/lib/vpsbot-query-NAME and /etc/vpsbot-NAME/config).
 PM2 users, services, Docker, nginx sites and certs are auto-detected; optional
 settings live in /etc/vpsbot/config.
 
@@ -32,8 +33,28 @@ import tempfile
 import time
 import urllib.request
 
-CONFIG_FILE = "/etc/vpsbot/config"
-STATE_DIR = "/var/lib/vpsbot-query"
+def _script_name(argv0, prefix):
+    """Real name when executed directly; `__file__` when imported by tests."""
+    name = os.path.basename(argv0 or "")
+    if not name.startswith(prefix):
+        name = os.path.basename(__file__)
+    return name
+
+
+def _path_suffix(argv0, prefix):
+    """`vpsbot-query` -> "", `vpsbot-query-test` -> "-test" (parallel instance)."""
+    name = _script_name(argv0, prefix)
+    suffix = name[len(prefix):]
+    if not suffix or re.fullmatch(r"-[a-z][a-z0-9-]{0,15}", suffix):
+        return suffix
+    return ""
+
+
+SUFFIX = _path_suffix(sys.argv[0], "vpsbot-query")
+CONFIG_FILE = os.path.join(os.environ.get("VPSBOT_ETC") or "/etc/vpsbot" + SUFFIX, "config")
+STATE_DIR = os.environ.get("VPSBOT_QUERY_STATE") or "/var/lib/vpsbot-query" + SUFFIX
+BOT_USER = os.environ.get("VPSBOT_USER") or "vpsbot" + SUFFIX
+QUERY_CMD = _script_name(sys.argv[0], "vpsbot-query")
 BASELINE = f"{STATE_DIR}/baseline.json"
 SSH_CURSOR = f"{STATE_DIR}/ssh.cursor"
 DOMAIN_CACHE = f"{STATE_DIR}/domains.json"
@@ -513,7 +534,7 @@ def load_baseline():
 def integrity():
     base = load_baseline()
     if not base:
-        return {"files": ["(no baseline - run: sudo vpsbot-query baseline)"], "ports": []}
+        return {"files": [f"(no baseline - run: sudo {QUERY_CMD} baseline)"], "ports": []}
     now, old = watched_files(), base["files"]
     changes = [f"added {p}" for p in sorted(now.keys() - old.keys())]
     changes += [f"removed {p}" for p in sorted(old.keys() - now.keys())]
@@ -1255,7 +1276,7 @@ def cmd_security():
 def cmd_backup():
     if not (BACKUP_LOG or BACKUP_GLOB):
         return HTML + ("💾 <b>Backup</b>\n\nNot configured. Set <code>BACKUP_LOG</code> and/or "
-                       "<code>BACKUP_GLOB</code> in <code>/etc/vpsbot/config</code>.")
+                       f"<code>BACKUP_GLOB</code> in <code>{CONFIG_FILE}</code>.")
     files = backup_files()
     st = file_stat(files[-1]) if files else None
     age_h = f"{BACKUP_MAX_AGE_H:g}"
@@ -1389,7 +1410,7 @@ def cmd_check_domains():
 
 
 def cmd_baseline():
-    if os.environ.get("SUDO_USER") == "vpsbot":
+    if os.environ.get("SUDO_USER") == BOT_USER:
         return "Refused: the baseline can only be reset by an admin on the server."
     os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
     data = {"ts": time.time(), "files": watched_files(), "ports": sorted(listening())}

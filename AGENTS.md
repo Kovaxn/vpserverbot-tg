@@ -50,6 +50,15 @@ Upstream is `naffiziqbal/vpsbot-tg`; this working fork's `origin` is `Kovaxn/vps
 - Outsider silence: unauthorized updates produce no visible reaction and no callback answer; one
   anonymized notice goes only to the work chat, aggregated by bounded `NoticeLedger`.
 - No HTTP metrics endpoint and no mutable remote install references.
+- `--instance NAME` installs a fully isolated parallel copy for testing next to another `vpsbot`:
+  `vpsbot-NAME` user, `/opt|etc|var/lib/vpsbot-NAME`, `/var/lib/vpsbot-query-NAME`,
+  `/var/lib/vpsbot-agent-NAME`, `vpsbot-NAME.service`, `vpsbot-query-NAME` / `vpsbot-setup-NAME` /
+  `vpsbot-check-config-NAME`, and `sudoers.d/vpsbot-NAME` + `vpsbot-agent-NAME`.
+- Instance names are validated as `^[a-z][a-z0-9-]{0,15}$`; `agent` is reserved because it names the
+  default agent sudoers file. Empty instance must reproduce the historical default layout exactly.
+- Helpers derive the instance from their own executable name (`vpsbot-query-test`), not from sudo
+  environment, because sudo strips `VPSBOT_*`; `bot.py` gets `VPSBOT_ETC` / `VPSBOT_HELPER` /
+  `VPSBOT_USER` from the rendered unit.
 
 ---
 
@@ -69,6 +78,7 @@ cluster.conf.example    — hub fleet config reference
 tests/test_bot.py       — bot config, roles, alerts, reload, export, diag, UX regressions
 tests/test_vpsbot_query.py — collector regressions (path safety, redaction, setpriv)
 tests/test_installer_safety.py — symlink guards and uninstall behavior
+tests/test_instance_install.py — default vs `--instance` paths, unit rendering, helper name derivation
 tests/test_ssh_wrapper.py — forced-command allowlist regressions
 tests/test_sha256sums.py — guard against stale checksum manifest
 README.md / README-CENTRAL.md — operator docs (English / Russian)
@@ -96,7 +106,10 @@ README.md / README-CENTRAL.md — operator docs (English / Russian)
 - Agent install must run from the full release folder (including `SHA256SUMS`); `/opt/vpsbot` on the
   hub is kept complete for copying to agents.
 - `install-agent.sh --uninstall` refuses to run when a hub unit exists, otherwise it would remove the
-  shared helper/user and break `vpsbot.service`.
+  shared helper/user and break `vpsbot.service`; with `--instance NAME` the guard checks
+  `vpsbot-NAME.service` and removes only the instance agent.
+- Keep the `# --- instance paths` / `# --- systemd unit` blocks in `install.sh` and
+  `install-agent.sh`: `tests/test_instance_install.py` sources them to verify default and named paths.
 - Startup now calls `validate_cluster()`; bad thresholds or a huge `chat_id` must fail with a readable
   error, not a traceback.
 - Callback aliases are capped at 512; an expired `g:` alias reports “Button expired”. Keyboards are
@@ -113,14 +126,15 @@ README.md / README-CENTRAL.md — operator docs (English / Russian)
 - [ ] Remote-install docs still need a real published fork URL with an immutable ref for production use.
 
 **Recently completed:** full audit remediation — installer symlink/ownership safety, startup config
-validation, alert lifecycle fixes, collector TOCTOU/setpriv hardening, tests and docs (2026-11-30).
+validation, alert lifecycle fixes, collector TOCTOU/setpriv hardening, tests and docs (2026-11-30);
+`--instance NAME` parallel install support for hub + agent (2026-12-01).
 
 ---
 
 ## Commands
 
 ```bash
-# Full regression suite (162 tests at last run)
+# Full regression suite (177 tests at last run)
 python3 -m unittest discover -s tests -q
 
 # Config check (also run automatically at bot startup)

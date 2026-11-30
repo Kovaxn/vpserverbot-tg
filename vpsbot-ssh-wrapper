@@ -10,9 +10,14 @@
 # This is an independent gate: the command is allowlisted here too, arguments are split
 # with globbing disabled, and everything is passed as "$@" (never re-evaluated by a shell).
 set -fu
-HELPER=/usr/local/sbin/vpsbot-query
-prefix="sudo -n $HELPER"
 die() { echo "vpsbot-agent: $*" >&2; exit 126; }
+SELF=${0##*/}
+case "$SELF" in
+  vpsbot-ssh-wrapper|vpsbot-ssh-wrapper-*) SUFFIX=${SELF#vpsbot-ssh-wrapper} ;;
+  *) die "unexpected wrapper name" ;;
+esac
+HELPER=/usr/local/sbin/vpsbot-query$SUFFIX
+prefix="sudo -n $HELPER"
 
 cmd=${SSH_ORIGINAL_COMMAND-}
 case "$cmd" in

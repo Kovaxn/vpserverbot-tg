@@ -43,6 +43,28 @@ settings are kept.
 `REF`: `curl -fsSL "https://raw.githubusercontent.com/Kovaxn/vpserverbot-tg/$REF/install.sh" | sudo VPSBOT_REF="$REF" bash -s -- --uninstall`
 **Change token / chat:** `sudo vpsbot-setup`
 
+### Parallel test install (`--instance`)
+
+To run this fork next to another `vpsbot` install on the same host, give the second copy an
+instance name. Every path, user and unit gets the suffix, so the two installations never share
+state:
+
+```bash
+sudo ./install.sh --instance test                 # /opt/vpsbot-test, /etc/vpsbot-test, vpsbot-test.service
+sudo vpsbot-setup-test                            # token goes to /etc/vpsbot-test/env
+sudo vpsbot-check-config-test && sudo systemctl status vpsbot-test
+```
+
+On monitored servers install the matching agent side:
+
+```bash
+sudo bash install-agent.sh --instance test --key-file /var/lib/vpsbot-test/keys/id_ed25519.pub --hub-ip <hub IP>
+```
+
+The instance user is `vpsbot-test`, so agent hints print `user = vpsbot-test` for `cluster.conf`.
+`--uninstall --instance test` removes only that instance; the default/upstream installation stays
+untouched. Instance names must match `[a-z][a-z0-9-]{0,15}`.
+
 Requirements: Linux with systemd, `sudo`, Python ≥ 3.8 (installed automatically via apt/dnf if missing).
 Built for Debian/Ubuntu (Python 3.8+ compatible); fresh install, setup, update and uninstall tested on Ubuntu 24.04.
 

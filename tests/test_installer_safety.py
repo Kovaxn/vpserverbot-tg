@@ -28,14 +28,29 @@ def guard_snippet(script):
             + "\n".join(body) + "\nrefuse_symlinks \"$@\"\n")
 
 
-def marked_block(script, start_marker, end_marker, call):
+def marked_block(script, start_marker, end_marker, call, instance=""):
+    suffix = f"-{instance}" if instance else ""
     text = (ROOT / script).read_text(encoding="utf-8")
     start = text.index(start_marker)
     end = text.index(end_marker, start)
     body = "\n".join(text[start:end].splitlines()[1:])
     prelude = ("die() { printf '%s\\n' \"$*\" >&2; exit 1; }\n"
                "say() { :; }\n"
-               "refuse_symlinks() { :; }\n")
+               "refuse_symlinks() { :; }\n"
+               f"SUFFIX='{suffix}'\nUSER_NAME=vpsbot{suffix}\n"
+               f"OPT_DIR=/opt/vpsbot{suffix}\nETC_DIR=/etc/vpsbot{suffix}\n"
+               f"STATE_DIR=/var/lib/vpsbot{suffix}\n"
+               f"QUERY_STATE=/var/lib/vpsbot-query{suffix}\n"
+               f"UNIT_NAME=vpsbot{suffix}.service\n"
+               f"UNIT_FILE=/etc/systemd/system/vpsbot{suffix}.service\n"
+               f"SUDOERS_FILE=/etc/sudoers.d/vpsbot{suffix}\n"
+               f"HELPER=/usr/local/sbin/vpsbot-query{suffix}\n"
+               f"SETUP=/usr/local/sbin/vpsbot-setup{suffix}\n"
+               f"CHECK=/usr/local/sbin/vpsbot-check-config{suffix}\n"
+               f"AGENT_HOME=/var/lib/vpsbot-agent{suffix}\n"
+               f"WRAPPER=/usr/local/sbin/vpsbot-ssh-wrapper{suffix}\n"
+               f"AGENT_SUDOERS=/etc/sudoers.d/vpsbot-agent{suffix}\n"
+               f'HUB_UNIT="${{HUB_UNIT:-/etc/systemd/system/vpsbot{suffix}.service}}"\n')
     return prelude + body + "\n" + call + "\n"
 
 
@@ -138,10 +153,49 @@ class UninstallTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertIn("-r vpsbot", calls.read_text())
 
+    def test_instance_hub_uninstall_touches_only_that_instance(self):
+        with tempfile.TemporaryDirectory() as td:
+            bin_dir, calls = stub_bin(td)
+            proc = subprocess.run(["bash", "-c", marked_block(
+                "install.sh", HUB_UNINSTALL_START, HUB_UNINSTALL_END, "uninstall_hub", instance="test")],
+                env={"PATH": f"{bin_dir}:/usr/bin:/bin", "CALLS": str(calls)},
+                capture_output=True, text=True, timeout=10)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            lines = calls.read_text().splitlines()
+            self.assertIn("disable --now vpsbot-test.service", lines)
+            for path in ("/etc/systemd/system/vpsbot-test.service", "/etc/sudoers.d/vpsbot-test",
+                         "/usr/local/sbin/vpsbot-query-test", "/opt/vpsbot-test",
+                         "/var/lib/vpsbot-query-test"):
+                self.assertTrue(any(path in line for line in lines), path)
+            for line in lines:
+                self.assertNotIn("/etc/systemd/system/vpsbot.service", line)
+                self.assertNotIn("/opt/vpsbot ", line)
+                self.assertNotIn("--now vpsbot.service", line)
+
+    def test_instance_agent_uninstall_touches_only_that_instance(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            bin_dir, calls = stub_bin(td)
+            proc = subprocess.run(["bash", "-c", marked_block(
+                "install-agent.sh", AGENT_UNINSTALL_START, AGENT_UNINSTALL_END, "uninstall_agent",
+                instance="test")],
+                env={"PATH": f"{bin_dir}:/usr/bin:/bin", "CALLS": str(calls),
+                     "HUB_UNIT": str(base / "vpsbot-test.service")},
+                capture_output=True, text=True, timeout=10)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            lines = calls.read_text().splitlines()
+            self.assertIn("-r vpsbot-test", lines)
+            for path in ("/etc/sudoers.d/vpsbot-agent-test", "/usr/local/sbin/vpsbot-query-test",
+                         "/usr/local/sbin/vpsbot-ssh-wrapper-test", "/var/lib/vpsbot-query-test"):
+                self.assertTrue(any(path in line for line in lines), path)
+            for line in lines:
+                self.assertNotIn("/etc/sudoers.d/vpsbot-agent ", line)
+                self.assertNotIn("/var/lib/vpsbot-query ", line)
+
     def test_agent_install_verifies_checksums_before_installing_root_helpers(self):
         text = (ROOT / "install-agent.sh").read_text(encoding="utf-8")
         verify = text.find("sha256sum -c --status SHA256SUMS")
-        install = text.find('install -o root -g root -m 755 "$SRC/vpsbot-query" /usr/local/sbin/vpsbot-query')
+        install = text.find('install -o root -g root -m 755 "$SRC/vpsbot-query" "$HELPER"')
         self.assertGreater(verify, -1)
         self.assertGreater(install, -1)
         self.assertLess(verify, install)

@@ -16,7 +16,21 @@ import time
 import urllib.error
 import urllib.request
 
-ENV = "/etc/vpsbot/env"
+def _path_suffix(argv0, prefix):
+    """`vpsbot-setup` -> "", `vpsbot-setup-test` -> "-test" (parallel instance)."""
+    name = os.path.basename(argv0 or "")
+    if name.startswith(prefix):
+        suffix = name[len(prefix):]
+        if not suffix or re.fullmatch(r"-[a-z][a-z0-9-]{0,15}", suffix):
+            return suffix
+    return ""
+
+
+SUFFIX = _path_suffix(sys.argv[0], "vpsbot-setup")
+ETC_DIR = os.environ.get("VPSBOT_ETC") or "/etc/vpsbot" + SUFFIX
+SERVICE = os.environ.get("VPSBOT_SERVICE") or "vpsbot" + SUFFIX
+ENV = os.path.join(ETC_DIR, "env")
+SETUP_CMD = os.path.basename(sys.argv[0]) or "vpsbot-setup"
 
 # same as the bot: IPv4 to Telegram is the reliable path on many VPS networks
 _getaddrinfo = socket.getaddrinfo
@@ -58,7 +72,7 @@ def detect_chat(token, username):
             if m.get("chat", {}).get("type") == "private":
                 api(token, "getUpdates", offset=offset, timeout=0)   # acknowledge
                 return m
-    sys.exit("No message received. Run `sudo vpsbot-setup` again.")
+    sys.exit(f"No message received. Run `sudo {SETUP_CMD}` again.")
 
 
 def main():
@@ -74,7 +88,7 @@ def main():
     username = me["result"]["username"]
     print(f"   ✓ token OK: @{username}")
 
-    systemctl("stop", "vpsbot")            # its long-poll would steal our getUpdates
+    systemctl("stop", SERVICE)             # its long-poll would steal our getUpdates
     hook = (api(token, "getWebhookInfo").get("result") or {}).get("url")
     if hook:
         if input(f"   This bot has a webhook ({hook}); polling needs it removed. Remove? [y/N] ").strip().lower() != "y":
@@ -94,22 +108,22 @@ def main():
     if not re.fullmatch(r"-?\d+", chat):
         sys.exit("VPSBOT_CHAT_ID must be a number")
 
-    os.makedirs("/etc/vpsbot", exist_ok=True)
+    os.makedirs(ETC_DIR, exist_ok=True)
     old = os.umask(0o027)
     with open(ENV, "w") as fh:
         fh.write(f"VPSBOT_TOKEN={token}\nVPSBOT_CHAT_ID={chat}\n")
     os.umask(old)
-    subprocess.run(["chown", "root:vpsbot", ENV], check=True)
+    subprocess.run(["chown", f"root:{SERVICE}", ENV], check=True)
     os.chmod(ENV, 0o640)
     print(f"   ✓ saved {ENV}")
 
-    systemctl("enable", "vpsbot")
-    systemctl("restart", "vpsbot")
+    systemctl("enable", SERVICE)
+    systemctl("restart", SERVICE)
     time.sleep(4)
-    if systemctl("is-active", "--quiet", "vpsbot") != 0:
-        subprocess.run(["journalctl", "-u", "vpsbot", "-n", "15", "--no-pager"])
-        sys.exit("vpsbot failed to start (log above).")
-    print(f"\n✅ vpsbot is running. Check Telegram — @{username} just said hello. Try /health")
+    if systemctl("is-active", "--quiet", SERVICE) != 0:
+        subprocess.run(["journalctl", "-u", SERVICE, "-n", "15", "--no-pager"])
+        sys.exit(f"{SERVICE} failed to start (log above).")
+    print(f"\n✅ {SERVICE} is running. Check Telegram — @{username} just said hello. Try /health")
 
 
 if __name__ == "__main__":

@@ -9,6 +9,10 @@ Group=vpsbot
 EnvironmentFile=-/etc/vpsbot/env
 EnvironmentFile=-/etc/vpsbot/config
 Environment=VPSBOT_CLUSTER=/etc/vpsbot/cluster.conf
+Environment=VPSBOT_ETC=/etc/vpsbot
+Environment=VPSBOT_HELPER=/usr/local/sbin/vpsbot-query
+Environment=VPSBOT_USER=vpsbot
+Environment=VPSBOT_SERVICE=vpsbot
 ExecStart=/usr/bin/python3 -I /opt/vpsbot/bot.py
 # SIGHUP only reloads thresholds / allowlist / heartbeat / mute (no monitor restart)
 ExecReload=/bin/kill -HUP $MAINPID
