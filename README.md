@@ -7,8 +7,19 @@ One command to install, one token to paste. No dependencies beyond Python 3.8+.
 
 ## Install
 
+Recommended — install from a local checkout (the installer verifies `SHA256SUMS`):
+
 ```bash
-curl -fsSL https://raw.githubusercontent.com/naffiziqbal/vpsbot-tg/main/install.sh | sudo bash
+git clone https://github.com/naffiziqbal/vpsbot-tg && sudo ./vpsbot-tg/install.sh
+```
+
+For a remote install, pin an **immutable** commit/tag; mutable branches such as `main` are refused.
+Before running it, replace the example repository URL below with your own fork/release URL:
+
+```bash
+REF=<full-40-char-commit-sha-or-vX.Y.Z-tag>   # e.g. v1.0.0
+curl -fsSL "https://raw.githubusercontent.com/naffiziqbal/vpsbot-tg/$REF/install.sh" \
+  | sudo VPSBOT_REF="$REF" bash
 ```
 
 Run it as your admin user (any account with sudo, or root) — not as an app/deploy user. Install once:
@@ -25,11 +36,10 @@ The installer sets everything up, then walks you through:
 That's it — the bot says hello in Telegram. Send `/health`. (The installer already records the
 integrity baseline; you don't need to run `baseline` after installing.)
 
-> Prefer to read before you run? `git clone https://github.com/naffiziqbal/vpsbot-tg && sudo ./vpsbot-tg/install.sh`
-> does the same from a local checkout.
-
-**Update:** run the same `curl … | sudo bash` again — your token and settings are kept.
-**Uninstall:** `curl -fsSL https://raw.githubusercontent.com/naffiziqbal/vpsbot-tg/main/install.sh | sudo bash -s -- --uninstall`
+**Update:** re-run the same pinned command (or `sudo ./install.sh` from the checkout) — your token and
+settings are kept.
+**Uninstall:** from a checkout `sudo ./install.sh --uninstall`; for a remote install, reuse the same
+`REF`: `curl -fsSL "https://raw.githubusercontent.com/naffiziqbal/vpsbot-tg/$REF/install.sh" | sudo VPSBOT_REF="$REF" bash -s -- --uninstall`
 **Change token / chat:** `sudo vpsbot-setup`
 
 Requirements: Linux with systemd, `sudo`, Python ≥ 3.8 (installed automatically via apt/dnf if missing).
@@ -54,10 +64,36 @@ Built for Debian/Ubuntu (Python 3.8+ compatible); fresh install, setup, update a
 | `/security` | SSH logins & failures, fail2ban bans, sudo usage, integrity, threat indicators |
 | `/backup` | Latest backup (if configured) |
 | `/week` | Weekly summary: site uptime %, app restarts & peak memory, CPU/RAM peaks, disk/DB growth, alert counts |
-| `/alerts` | Alerts currently active |
+| `/alerts [server]` | Active alerts with ids, ack/snooze state and action buttons |
+| `/ack [server] <id\|key>` | Acknowledge an alert (no repeat push; recovery still reported) |
+| `/snooze [server] <id\|key> [minutes]` | Silence one alert for 1–1440 min, then re-notify if still active |
+| `/mute [server] [minutes]` | Silence all pushes for 1–1440 min; checks and history continue |
+| `/unmute [server]` | Resume pushes and list everything still active |
+| `/diag` | Self-check: install hash, config hash, polling age, heartbeat, roles, node/alert state, history size, uptime (admins) |
+| `/audit [N]` | Last N (max 100) user actions with actor and redacted details, stored in `history.db` (admins) |
+| `/note <server> <text>` | Save a short hub-local note; `--clear` removes it (admins) |
+| `/notes [server]` | Show saved notes, with buttons to jump to a server |
+| `/export [server] [1h\|24h\|7d\|30d]` | CSV document of metric history (last 10 000 rows, oldest first) |
 
-Replies have buttons: **🔄 Refresh** updates the message in place, graphs switch range in place, and every
-alert carries shortcuts to the matching logs / graph / status.
+**Roles.** Private chats remain owner-only. In a group, `allowed_users` is the allowlist; add `admins` and
+`viewers` in `[bot]` to split access. The owner (`chat_id`) is always an admin. Admins may ack/snooze/mute,
+write notes, run `/audit` and `/diag`; viewers get read-only reports and no action buttons in `/alerts`. Push
+alerts in a group are one message for everyone, so their buttons stay visible — a viewer's click is rejected
+and audited. If no roles are configured, every user in the old `allowed_users` list keeps full access. All
+authorized commands and callbacks are written to the `audit` table (90-day retention); secret-like values
+in details and user-supplied names are redacted there. Complete outsiders get no reaction whatsoever: a
+single anonymized notice goes to the work chat only when they contact the bot from another chat.
+
+**Operator notes.** `/note web1 "maintenance Sunday"` is stored in `history.db` on the hub (one line, max 240
+characters, never sent to the server). It appears in `/fleet`, `/health web1` and `/notes`, survives restarts,
+and is HTML-escaped on output. Only admins can write or clear notes; do not put secrets in them.
+
+`/help` is grouped (Overview, Inspection, Alerts, Memory) and hides admin commands from viewers; Telegram's
+global `/` menu likewise lists only commands that every allowed user may run.
+
+Replies have buttons: **🔄 Refresh** updates the message in place, graphs switch range in place, notes open
+from the fleet summary and `/health`, and every alert carries shortcuts to the matching logs / graph / status.
+When some active alerts have no buttons (the 16-button cap), `/alerts` says how many are covered.
 
 Sections for things you don't run (Docker, PM2, nginx, fail2ban…) simply don't appear.
 
@@ -66,6 +102,12 @@ Sections for things you don't run (Docker, PM2, nginx, fail2ban…) simply don't
 Checked every minute (sites and databases every 5). Each alert fires **once**, then a ✅ when it clears.
 Alerts from one check arrive as **one message**, and symptoms are grouped under their cause: when nginx is down
 you get "nginx is failed → 12 sites affected", not 13 messages (same for Docker → containers, PM2 → apps).
+
+Active alerts are stored in `history.db`: a bot restart restores them silently (`/alerts` still shows them) instead
+of replaying old notifications. Every alert carries **✅ Ack**, **⏰ 30m**, **⏰ 2h** buttons; the same actions work
+as commands with a numeric `#id` or the alert key. Snoozed alerts re-notify once when the timer expires if they
+are still active. `/mute <server> <minutes>` is a maintenance window: checks and history continue, pushes stop,
+and `/unmute` returns a digest of what is still broken.
 
 - **Down:** systemd services, PM2 apps (plus every restart), Docker containers, HTTPS sites (2 failed checks)
 - **Apps:** crash loops (≥ 3 restarts/hour) and memory leaks (steady climb ≥ 150 MB over hours, since the last restart)
@@ -100,23 +142,45 @@ The bot itself can never reset the baseline — an attacker who hijacked your Te
 
 ## Settings
 
+**Config check and reload (fleet setup).** `sudo vpsbot-check-config` validates `/etc/vpsbot/cluster.conf`
+read-only and reports every problem with a non-zero exit code, without starting Telegram polling.
+After edits, `sudo systemctl reload vpsbot` applies thresholds, `allowed_users`, `admins`/`viewers`,
+`heartbeat_url` and the mute state without restarting monitor threads. Changing the server list, token or `chat_id` requires
+`sudo systemctl restart vpsbot` — reload deliberately refuses those. `/diag` shows the effective state
+and whether the installed `bot.py` matches `SHA256SUMS`.
+
+**Fleet scaling.** Background checks share a bounded SSH pool (`VPSBOT_SSH_SLOTS`, default 6, range 1–32);
+interactive commands use a separate 2-slot pool, so a busy fleet never starves `/health`. Checks are
+staggered with jitter. SSH ControlMaster sockets live in `/var/lib/vpsbot/ssh` (0700, bot-owned), which
+also drops connection overhead on each 1-minute poll.
+
 Everything is auto-detected: PM2 users (only those with a running PM2 daemon — the bot never starts one),
 enabled services (nginx, Docker, SSH, cron, fail2ban, databases, `certbot.timer`, `pm2-*`), Docker,
 nginx sites and Let's Encrypt certs. Optional extras go in `/etc/vpsbot/config`
 (see [`config.example`](config.example)), then `sudo systemctl restart vpsbot`:
 
+`/etc/vpsbot/config` is also loaded as a systemd `EnvironmentFile`, so use exactly
+one `KEY=value` per line and put comments on their own lines (no inline comments):
+
 ```ini
-CPU_ALERT=90  MEM_ALERT=90  DISK_ALERT=85  CERT_DAYS=14  DAILY_HOUR=9
-EXTRA_UNITS="myapp worker"                 # more systemd units to watch
-PM2_USERS="deploy"                         # limit PM2 users
-BLOCKED_NETS="203.0.113.7 198.51.100.0/24" # alert on outbound packets to these (iptables OUTPUT DROP)
+# additional systemd units to watch
+EXTRA_UNITS="myapp worker"
+# limit PM2 users
+PM2_USERS="deploy"
+# alert on outbound packets to these (iptables OUTPUT DROP)
+BLOCKED_NETS="203.0.113.7 198.51.100.0/24"
 BACKUP_NAME="Postgres backup"
 BACKUP_LOG=/var/log/backup.log
-BACKUP_GLOB=/var/backups/db/*.dump         # alert if newest is older than BACKUP_MAX_AGE_H (26)
-SITES_BEHIND_PROXY=1                       # also check sites whose DNS points at a CDN
-HEARTBEAT_URL=https://hc-ping.com/<uuid>   # dead-man's switch
-SITE_EXPECT="example.com=Welcome"          # content check
-DOMAINS="example.org"                      # more domains to watch for expiry
+# alert if newest backup is older than BACKUP_MAX_AGE_H (26 hours)
+BACKUP_GLOB=/var/backups/db/*.dump
+# also check sites whose DNS points at a CDN
+SITES_BEHIND_PROXY=1
+# dead-man's switch
+HEARTBEAT_URL=https://hc-ping.com/<uuid>
+# content check
+SITE_EXPECT="example.com=Welcome"
+# more domains to watch for expiry
+DOMAINS="example.org"
 ```
 
 All thresholds for the newer alerts (traffic, leaks, outbound, forecast…) are listed in `config.example`.
@@ -134,7 +198,9 @@ Telegram ⇄ bot.py  (user "vpsbot": no login shell, no home, not in docker grou
 - **Read-only.** There is no command that restarts, stops or executes anything. Database checks run fixed
   read-only queries (`pg_stat_activity`, `INFO`, `serverStatus`) and never read passwords — password-protected
   Redis/Mongo are only checked for reachability.
-- **Only your chat.** Messages from anyone else are ignored, and you're told someone tried.
+- **Only your chat.** Outsiders get no reaction at all: no answer, no callback acknowledgement. If they contact
+  the bot from another chat, one compact notice with their user id goes to the work chat; attempts from inside
+  the work chat itself are logged internally and stay silent there.
 - **No open ports.** Long-polling, outbound HTTPS only; no webhook.
 - **Code is root-owned** (`/opt/vpsbot`, `/usr/local/sbin`), so the bot user can't modify what it runs.
 - **Token** lives only in `/etc/vpsbot/env` (`root:vpsbot 640`). Never commit or paste it anywhere;

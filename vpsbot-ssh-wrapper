@@ -1,0 +1,51 @@
+#!/bin/sh
+# vpsbot-central — forced command for the hub's SSH key (installed by install-agent.sh).
+#
+# The hub connects to this server as the system user `vpsbot`, whose login shell IS this
+# script, and whose authorized_keys line additionally carries command="...this script...".
+# So the only thing a holder of the hub key can ever do here is:
+#
+#     sudo -n /usr/local/sbin/vpsbot-query <command> [args]
+#
+# This is an independent gate: the command is allowlisted here too, arguments are split
+# with globbing disabled, and everything is passed as "$@" (never re-evaluated by a shell).
+set -fu
+HELPER=/usr/local/sbin/vpsbot-query
+prefix="sudo -n $HELPER"
+die() { echo "vpsbot-agent: $*" >&2; exit 126; }
+
+cmd=${SSH_ORIGINAL_COMMAND-}
+case "$cmd" in
+  "$prefix")
+    set --
+    ;;
+  "$prefix "?*)
+    args=${cmd#"$prefix" }
+    case "$args" in *[!A-Za-z0-9_.:[:space:]-]*) die "bad argument characters" ;; esac
+    set -f                              # no pathname expansion on the split
+    set -- $args
+    ;;
+  *)
+    die "forbidden command"
+    ;;
+esac
+
+[ "$#" -le 3 ] || die "too many arguments"
+case "${1-}" in
+  health|apps|docker|sites|certs|errors|top|disk|net|security|backup|traffic|db|domains|check|check-sites|check-db|check-domains|logs-list|logs)
+    ;;
+  *) die "forbidden command: ${1-}" ;;
+esac
+if [ "$#" -gt 1 ] && [ "$1" != logs ] && [ "$1" != traffic ]; then
+  die "this command takes no arguments"
+fi
+if [ "$1" = traffic ] && [ "$#" -gt 2 ]; then
+  die "traffic takes at most one argument"
+fi
+for a in "$@"; do
+  case "$a" in
+    ?*[!A-Za-z0-9_.:-]*) die "bad argument: $a" ;;
+  esac
+  [ "${#a}" -le 64 ] || die "argument too long"
+done
+exec sudo -n "$HELPER" "$@"

@@ -1,18 +1,21 @@
 [Unit]
-Description=Telegram VPS monitor bot (read-only)
+Description=Telegram fleet monitor bot (read-only, vpsbot-central)
 After=network-online.target docker.service
 Wants=network-online.target
 
 [Service]
 User=vpsbot
 Group=vpsbot
-EnvironmentFile=/etc/vpsbot/env
+EnvironmentFile=-/etc/vpsbot/env
 EnvironmentFile=-/etc/vpsbot/config
+Environment=VPSBOT_CLUSTER=/etc/vpsbot/cluster.conf
 ExecStart=/usr/bin/python3 -I /opt/vpsbot/bot.py
+# SIGHUP only reloads thresholds / allowlist / heartbeat / mute (no monitor restart)
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
 RestartSec=15
 ProtectSystem=full
-# metrics history for /graph, forecasts and /week: /var/lib/vpsbot/history.db
+# metrics history + hub SSH key + known_hosts: /var/lib/vpsbot
 StateDirectory=vpsbot
 StateDirectoryMode=0700
 

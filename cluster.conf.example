@@ -1,0 +1,77 @@
+# vpsbot-central — КОНФИГ ХАБА (один бот на все серверы).
+# Хранит список серверов и все настройки бота. После правок безопасных ключей:
+# sudo systemctl reload vpsbot; после смены серверов/токена/chat_id: sudo systemctl restart vpsbot
+#
+# Как это работает: бот крутится на ОДНОМ (самом надёжном) сервере — хабе. Себя хаб
+# мониторит локально через sudo, остальные серверы — по SSH тем же read-only
+# коллектором vpsbot-query (ключ хаба зажат на каждом сервере forced-command'ом).
+# Настройки конкретного сервера (какие юниты стеречь, бэкапы, SITE_EXPECT и т.п.)
+# лежат на САМОМ сервере в /etc/vpsbot/config — их правят там (см. install-agent.sh).
+
+[bot]
+# Токен бота и ID чата. Если оставить закомментированными — берутся из /etc/vpsbot/env
+# (их пишет vpsbot-setup). Один бот = один чат = все серверы в нём.
+#token = 123456789:AAExamp1eT0ken
+#chat_id = 123456789
+# For group chats ONLY these user ids may give commands (chat_id alone is not enough).
+# Private chats are always restricted to the chat_id owner; leave this empty for private use.
+#allowed_users = 123456789,987654321
+# Роли в группе: admins меняют состояние алертов (/ack, /snooze, /mute, /unmute),
+# смотрят /audit и /diag; viewers только читают отчёты. Владелец chat_id — всегда admin.
+# Без admins/viewers старый allowed_users даёт полный доступ всем перечисленным.
+#admins = 123456789
+#viewers = 987654321,555555555
+
+# ----- пороги алертов: общие для всех серверов -----
+# любое из них можно переопределить внутри конкретного [server:имя]
+#daily_hour = 9           # час суточного отчёта /health (0-23)
+#weekly_day = 0           # день недельного отчёта (0 = понедельник)
+#cpu_alert = 90
+#mem_alert = 90
+#disk_alert = 85
+#disk_full_days = 7       # алерт, если по тренду диск заполнится за столько дней
+#backup_max_age_h = 26
+#site_slow_ms = 2000      # «медленно», если 3 проверки подряд дольше этого
+#domain_days = 30
+#leak_mb = 150            # утечка памяти: устойчивый рост на столько МБ за часы
+#crash_loop = 3           # >=3 рестартов за час = crash loop (PM2-приложения и systemd-юниты)
+#traffic_5xx_min = 20
+#traffic_5xx_pct = 10
+#traffic_spike_x = 10
+#traffic_min_rpm = 100
+#ip_flood_rpm = 200
+#net_tx_mb = 50
+#net_spike_x = 10
+
+# Dead-man's switch: хаб пингует этот URL каждую минуту, пока жив сам и видит серверы.
+# Заведите бесплатный check на https://healthchecks.io (period 1 min, grace 5 min):
+# когда пинги прекратятся — healthchecks.alert вам (это единственная защита от смерти
+# самого хаба, которую не замониторить изнутри).
+#heartbeat_url = https://hc-ping.com/your-uuid
+
+[ssh]
+# Подключение по умолчанию ко всем серверам ниже (каждый может переопределить).
+user = vpsbot
+port = 22
+# ключ хаба — создаёт install.sh на хабе; pub-часть ставится агентом на каждый сервер:
+key = /var/lib/vpsbot/keys/id_ed25519
+# helper фиксирован: /usr/local/sbin/vpsbot-query (SSH-wrapper разрешает только этот путь)
+#timeout = 30                            # сек на один вызов коллектора в цикле проверок
+
+# ----- СЕРВЕРЫ: одна секция [server:имя] на каждый -----
+# имя (алиас): буквы/цифры/-/_, с буквы, до 16 символов — оно же в командах: /health web1
+# порядок секций = порядок в /fleet и в подсказках. Первый = сервер по умолчанию.
+
+[server:hub]
+# Сам хаб (этот сервер). Мониторим локально, без SSH — самый надёжный не сломается:
+type = local
+
+# [server:web1]
+# host = 203.0.113.10
+#user = vpsbot            # (по умолчанию из [ssh])
+#port = 22
+#key = /var/lib/vpsbot/keys/id_ed25519
+#cpu_alert = 95           # пример: свой порог только для этого сервера
+
+# [server:web2]
+# host = 198.51.100.22

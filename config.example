@@ -18,6 +18,10 @@
 # it alerts you (email/Telegram) when the pings stop - i.e. when the server or the bot is down.
 #HEARTBEAT_URL=https://hc-ping.com/your-uuid
 
+# Hub only: how many collector calls may run in parallel (monitors share this pool;
+# Telegram commands have their own 2 slots). Default 6, min 1, max 32.
+#VPSBOT_SSH_SLOTS=6
+
 # Disk-full forecast: alert when the 72h trend fills the disk within this many days
 #DISK_FULL_DAYS=7
 

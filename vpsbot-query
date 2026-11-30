@@ -28,6 +28,7 @@ import ssl
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 
@@ -38,6 +39,8 @@ SSH_CURSOR = f"{STATE_DIR}/ssh.cursor"
 DOMAIN_CACHE = f"{STATE_DIR}/domains.json"
 UNIT_CANDIDATES = ["nginx", "apache2", "httpd", "caddy", "docker", "ssh", "sshd", "ssh.socket", "cron", "crond", "fail2ban",
                    "postgresql", "mysql", "mariadb", "redis-server", "redis", "mongod", "certbot.timer", "vpsbot"]
+HASH_CHUNK = 64 * 1024            # never read watched files into memory all at once
+HASH_MAX_BYTES = 16 * 1024 * 1024  # larger watched files are marked by size instead of hashed
 WATCH_GLOBS = [
     "/etc/ld.so.preload", "/etc/ld.so.conf", "/etc/ld.so.conf.d/*",
     "/etc/crontab", "/etc/cron.d/*", "/etc/cron.hourly/*", "/etc/cron.daily/*",
@@ -59,7 +62,7 @@ REDACT = [
     (re.compile(r"\b\d{8,10}:[A-Za-z0-9_-]{35}\b"), "[REDACTED-TG]"),
 ]
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
-HTML = "#html\n"   # marker: output is Telegram HTML (every dynamic value escaped with e())
+HTML = "#html\n"   # marker: Telegram HTML (dynamic values go through safe_text: redact, then escape)
 
 
 def load_config():
@@ -75,16 +78,38 @@ def load_config():
     return cfg
 
 
+def safe_int(value, default):
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return default
+
+
+def safe_float(value, default):
+    try:
+        return float(str(value).strip())
+    except (TypeError, ValueError):
+        return default
+
+
 CFG = load_config()
 BLOCKED_NETS = CFG.get("BLOCKED_NETS", "").split()
 EXTRA_UNITS = CFG.get("EXTRA_UNITS", "").split()
 BACKUP_NAME = CFG.get("BACKUP_NAME") or "Backup"
 BACKUP_LOG = CFG.get("BACKUP_LOG", "")
 BACKUP_GLOB = CFG.get("BACKUP_GLOB", "")
-CERT_DAYS = int(CFG.get("CERT_DAYS") or 14)
+BACKUP_MAX_AGE_H = safe_float(CFG.get("BACKUP_MAX_AGE_H") or 26, 26.0)
+CERT_DAYS = safe_int(CFG.get("CERT_DAYS") or 14, 14)
+SITE_SLOW_MS = safe_int(CFG.get("SITE_SLOW_MS") or 2000, 2000)
 EXTRA_DOMAINS = CFG.get("DOMAINS", "").split()
 # "host=text; host2=other text": alert when the page no longer contains the text (defacement / broken deploy)
-SITE_EXPECT = dict(x.strip().split("=", 1) for x in CFG.get("SITE_EXPECT", "").split(";") if "=" in x)
+SITE_EXPECT = {}
+for entry in CFG.get("SITE_EXPECT", "").split(";"):
+    if "=" not in entry:
+        continue
+    host, text = (part.strip().strip("\"'") for part in entry.split("=", 1))
+    if host and text:
+        SITE_EXPECT[host] = text
 # outbound TCP to public IPs on other ports is reported (+ OUT_PORTS_OK from the config)
 OUT_PORTS_OK = {"22", "25", "53", "80", "443", "465", "587", "853", "993", "995", "5222", "8443"} | set(
     CFG.get("OUT_PORTS_OK", "").split())
@@ -114,6 +139,31 @@ def redact(text):
 
 def e(v):
     return str(v).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def safe_text(v):
+    """Sanitize untrusted text *before* HTML escaping (entities can hide secrets)."""
+    return e(redact(str(v)))
+
+
+def atomic_write(path, data):
+    """Write a state file via a private temporary file so readers never see a partial write."""
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".tmp-")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def mb(n):
@@ -185,13 +235,40 @@ def pm2_users():
     return users
 
 
+def safe_user_log(path, user):
+    """Only allow a regular file inside the PM2 user's own home directory.
+
+    PM2's jlist output is controlled by that (unprivileged) user, but this helper
+    runs as root: a path like /etc/shadow or a symlink out of the home directory
+    must never become a log source.
+    """
+    if not isinstance(path, str) or not os.path.isabs(path):
+        return None
+    try:
+        home = os.path.realpath(user.pw_dir)
+        real = os.path.realpath(path)
+        if home == os.sep or os.path.commonpath([home, real]) != home or real == home:
+            return None
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        fd = os.open(real, flags)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return None
+        finally:
+            os.close(fd)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+    return real
+
+
 def pm2_apps():
     out = {}
     pm2 = shutil.which("pm2")
     if not pm2:
         return out
     for u in pm2_users():
-        raw = sh(["setpriv", f"--reuid={u.pw_uid}", f"--regid={u.pw_gid}", "--init-groups", "env",
+        raw = sh(["setpriv", f"--reuid={u.pw_uid}", f"--regid={u.pw_gid}", "--init-groups",
+                  "--no-new-privs", "--inh-caps=-all", "--reset-env", "env",
                   f"HOME={u.pw_dir}", f"PM2_HOME={u.pw_dir}/.pm2", pm2, "jlist"], timeout=30)
         try:
             procs = json.loads(raw[raw.index("["):])
@@ -199,12 +276,18 @@ def pm2_apps():
             out[f"{u.pw_name}/?"] = {"status": "pm2 unreachable", "restarts": 0, "uptime": 0, "mem": 0, "cpu": 0}
             continue
         for p in procs:
-            env = p.get("pm2_env", {})
-            up = (time.time() - env.get("pm_uptime", 0) / 1000) if env.get("status") == "online" else 0
-            out[f"{u.pw_name}/{p['name']}"] = {"status": env.get("status"), "restarts": env.get("restart_time", 0),
-                                               "uptime": up, "mem": p.get("monit", {}).get("memory", 0),
-                                               "cpu": p.get("monit", {}).get("cpu", 0),
-                                               "err_log": env.get("pm_err_log_path"), "out_log": env.get("pm_out_log_path")}
+            if not isinstance(p, dict):
+                continue
+            env = p.get("pm2_env")
+            env = env if isinstance(env, dict) else {}
+            monit = p.get("monit")
+            monit = monit if isinstance(monit, dict) else {}
+            up = (time.time() - safe_float(env.get("pm_uptime"), 0) / 1000) if env.get("status") == "online" else 0
+            name = str(p.get("name") or "?")
+            out[f"{u.pw_name}/{name}"] = {"status": env.get("status"), "restarts": env.get("restart_time", 0),
+                                          "uptime": up, "mem": monit.get("memory", 0), "cpu": monit.get("cpu", 0),
+                                          "err_log": safe_user_log(env.get("pm_err_log_path"), u),
+                                          "out_log": safe_user_log(env.get("pm_out_log_path"), u)}
     return out
 
 
@@ -215,11 +298,22 @@ def containers():
             c = json.loads(line)
         except ValueError:
             continue
-        out[c["Names"]] = {"state": c["State"], "status": c["Status"], "image": c["Image"]}
+        if not isinstance(c, dict):
+            continue
+        name, state, status, image = (c.get(k) for k in ("Names", "State", "Status", "Image"))
+        if not all(isinstance(v, str) and v for v in (name, state, status, image)):
+            continue
+        out[name] = {"state": state, "status": status, "image": image}
     return out
 
 
 def units():
+    """{unit: {"st": active state, "rs": automatic restarts since unit start}}.
+
+    NRestarts counts restarts triggered by Restart= (crashes) since the last manual
+    start: it grows during a crash loop and resets on `systemctl restart`, so a
+    deploy restart never looks like a crash. Timers/sockets have no counter (None).
+    """
     enabled = set()
     for line in sh(["systemctl", "list-unit-files", "--state=enabled", "--no-legend", "--type=service,timer,socket"]).splitlines():
         if line.split():
@@ -230,7 +324,19 @@ def units():
     for dup in ("sshd", "ssh.socket"):              # one entry for SSH is enough
         if dup in names and any(s in names for s in ("ssh", "sshd") if s != dup):
             names.remove(dup)
-    return {u: sh(["systemctl", "is-active", u]).strip() or "unknown" for u in names}
+    out = {}
+    for u in names:
+        st, rs = "unknown", None
+        for line in sh(["systemctl", "show", u, "-p", "ActiveState", "-p", "NRestarts", "--no-pager"]).splitlines():
+            if line.startswith("ActiveState="):
+                st = line.split("=", 1)[1].strip() or "unknown"
+            elif line.startswith("NRestarts="):
+                try:
+                    rs = int(line.split("=", 1)[1])
+                except ValueError:
+                    rs = None                     # timers/sockets: no restart counter
+        out[u] = {"st": st, "rs": rs}
+    return out
 
 
 def blocked_out_packets():
@@ -335,9 +441,32 @@ def watched_files():
                 if stat.S_ISLNK(st.st_mode):
                     files[p] = "link:" + os.readlink(p)
                 elif stat.S_ISREG(st.st_mode):
-                    with open(p, "rb") as f:
-                        files[p] = hashlib.sha256(f.read()).hexdigest()
-            except OSError:
+                    if st.st_size > HASH_MAX_BYTES:
+                        files[p] = f"big:{st.st_size}"      # still detectable, never read as root
+                        continue
+                    # lstat and open are separate syscalls: a user-owned watch path can be
+                    # swapped for a symlink or FIFO in between. O_NOFOLLOW/O_NONBLOCK plus
+                    # fstat close that window before root reads anything.
+                    fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                    try:
+                        opened = os.fstat(fd)
+                        if (not stat.S_ISREG(opened.st_mode)
+                                or opened.st_ino != st.st_ino
+                                or opened.st_size != st.st_size):
+                            files[p] = "unstable"           # changed during the scan
+                            continue
+                        h = hashlib.sha256()
+                        chunk = max(1, int(HASH_CHUNK))
+                        with os.fdopen(os.dup(fd), "rb") as f:
+                            while True:
+                                block = f.read(chunk)
+                                if not block:
+                                    break
+                                h.update(block)
+                        files[p] = h.hexdigest()
+                    finally:
+                        os.close(fd)
+            except (OSError, ValueError, TypeError):
                 pass
     return files
 
@@ -363,10 +492,22 @@ def tmp_exec_files():
 
 
 def load_baseline():
+    """A baseline is only usable when every field has the expected shape."""
     try:
-        return json.load(open(BASELINE))
+        with open(BASELINE) as f:
+            base = json.load(f)
     except (OSError, ValueError):
         return None
+    if not isinstance(base, dict):
+        return None
+    files, ports, ts = base.get("files"), base.get("ports"), base.get("ts")
+    if not isinstance(files, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in files.items()):
+        return None
+    if not isinstance(ports, list) or not all(isinstance(p, str) for p in ports):
+        return None
+    if isinstance(ts, bool) or not isinstance(ts, (int, float)):
+        return None
+    return {"ts": ts, "files": files, "ports": ports}
 
 
 def integrity():
@@ -403,8 +544,7 @@ def ssh_new_logins():
                 key = re.search(r"(SHA256:\S{8})", line)
                 logins.append(f"{m.group(2)} from {m.group(3)} ({m.group(1)}{' ' + key.group(1) + '…' if key else ''})")
     if new_cur:
-        with open(SSH_CURSOR, "w") as f:
-            f.write(new_cur)
+        atomic_write(SSH_CURSOR, new_cur)
     return logins
 
 
@@ -488,23 +628,71 @@ def site_ok(s):
 def log_sources():
     src = {}
     for key, a in pm2_apps().items():
-        user, name = key.split("/", 1)
-        if a.get("out_log") or a.get("err_log"):
-            src[name if name not in src else f"{user}.{name}"] = [("stderr", a.get("err_log") or ""),
-                                                                   ("stdout", a.get("out_log") or "")]
+        user_name, name = key.split("/", 1)
+        try:
+            user = pwd.getpwnam(user_name)      # re-check even if pm2_apps output was cached/tampered with
+        except KeyError:
+            continue
+        logs = [(label, safe_user_log(a.get(path_key), user), user)
+                for label, path_key in (("stderr", "err_log"), ("stdout", "out_log"))]
+        logs = [entry for entry in logs if entry[1]]
+        if logs:
+            src[name if name not in src else f"{user_name}.{name}"] = logs
+    # tuples: (label, path, reader_user). PM2 logs are read as their owner, never as root:
+    # even if the path is swapped after validation, root cannot be tricked into reading /etc/shadow.
     if os.path.isdir("/var/log/nginx"):
-        src["nginx"] = [("nginx error", "/var/log/nginx/error.log")]
-        src["access"] = [("nginx access", "/var/log/nginx/access.log")]
+        src["nginx"] = [("nginx error", "/var/log/nginx/error.log", None)]
+        src["access"] = [("nginx access", "/var/log/nginx/access.log", None)]
     if BACKUP_LOG:
-        src["backup"] = [("backup", BACKUP_LOG)]
+        src["backup"] = [("backup", BACKUP_LOG, None)]
     for c in containers():
-        src[f"docker:{c}"] = [("docker", f"docker:{c}")]
-    src["ssh"] = [("ssh", "journal:ssh")]
-    src["system"] = [("system errors", "journal:prio")]
+        src[f"docker:{c}"] = [("docker", f"docker:{c}", None)]
+    src["ssh"] = [("ssh", "journal:ssh", None)]
+    src["system"] = [("system errors", "journal:prio", None)]
+    for u in EXTRA_UNITS:                         # journald of the user's own systemd services (bots)
+        src[u] = [("journal", f"journal:unit:{u}", None)]
     return src
 
 
-def tail(path, n):
+def file_stat(path):
+    """(size, mtime) from one stat call, or None when the file disappeared."""
+    try:
+        st = os.stat(path)
+        return st.st_size, st.st_mtime
+    except (OSError, TypeError, ValueError):
+        return None
+
+
+TAIL_AS_USER = r'''
+import os, sys
+path, count = sys.argv[1], int(sys.argv[2])
+limit = 400 * max(1, count)
+with open(path, "rb") as f:
+    end = f.seek(0, 2)
+    start = max(0, end - limit)
+    f.seek(start)
+    sys.stdout.buffer.write(f.read(min(limit, end - start)))
+'''
+
+
+def tail_as_user(path, n, user):
+    """Read a user-owned log after dropping root; a swapped path cannot expose root-only files."""
+    try:
+        r = subprocess.run(["setpriv", f"--reuid={user.pw_uid}", f"--regid={user.pw_gid}", "--no-new-privs",
+                            "--init-groups", "--inh-caps=-all", "--reset-env",
+                            sys.executable, "-I", "-c", TAIL_AS_USER, path, str(n)],
+                           capture_output=True, timeout=20)
+        if r.returncode:
+            return ["(no log file)"]
+        return r.stdout.decode("utf-8", "replace").splitlines()[-n:]
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+        # Includes TimeoutExpired (e.g. a log path replaced with a FIFO).
+        return ["(no log file)"]
+
+
+def tail(path, n, user=None):
+    if user is not None:
+        return tail_as_user(path, n, user)
     if path.startswith("docker:"):
         r = subprocess.run(["docker", "logs", "--tail", str(n), path[7:]], capture_output=True, text=True, timeout=20)
         return (r.stdout + r.stderr).splitlines()[-n:]
@@ -512,17 +700,24 @@ def tail(path, n):
         return sh(["journalctl", "-u", "ssh", "-u", "sshd", "-n", str(n), "--no-pager", "-o", "short"]).splitlines()
     if path == "journal:prio":
         return sh(["journalctl", "-p", "err", "-b", "-n", str(n), "--no-pager", "-o", "short"]).splitlines()
+    if path.startswith("journal:unit:"):
+        unit = path[13:]
+        if re.fullmatch(r"[A-Za-z0-9_.:@-]+", unit):
+            return sh(["journalctl", "-u", unit, "-n", str(n), "--no-pager", "-o", "short"]).splitlines()
+        return ["(bad unit)"]
     try:
+        limit = 400 * max(1, int(n))       # one bounded read, even if the log grows while we look
         with open(path, "rb") as f:
-            f.seek(0, 2)
-            f.seek(max(0, f.tell() - 400 * n))
-            return f.read().decode("utf-8", "replace").splitlines()[-n:]
-    except OSError:
+            end = f.seek(0, 2)
+            start = max(0, end - limit)
+            f.seek(start)
+            return f.read(min(limit, end - start)).decode("utf-8", "replace").splitlines()[-n:]
+    except (OSError, ValueError, TypeError):
         return ["(no log file)"]
 
 
 def backup_files():
-    return sorted(glob.glob(BACKUP_GLOB), key=os.path.getmtime) if BACKUP_GLOB else []
+    return sorted(glob.glob(BACKUP_GLOB), key=lambda p: (file_stat(p) or (0, 0))[1]) if BACKUP_GLOB else []
 
 
 # ---------- nginx traffic ----------
@@ -633,29 +828,43 @@ def parse_pg(out):
     try:
         c, m, slow, size = out.strip().splitlines()[-1].split("|")
         return {"ok": True, "conns": int(c), "max": int(m), "slow": int(slow), "size": int(size)}
-    except ValueError:
+    except (ValueError, IndexError, TypeError, AttributeError):
         return {"ok": False, "err": (out.strip().splitlines() or ["no answer"])[-1][:120]}
 
 
 def parse_redis(out):
+    err = {"ok": False, "err": (out.strip().splitlines() or ["no answer"])[-1][:120]}
     if "NOAUTH" in out:
         return {"ok": True, "note": "password protected - reachability only"}
     info = dict(l.split(":", 1) for l in out.splitlines() if ":" in l and not l.startswith("#"))
     if "connected_clients" not in info:
-        return {"ok": False, "err": (out.strip().splitlines() or ["no answer"])[-1][:120]}
-    return {"ok": True, "conns": int(info["connected_clients"]), "max": int(info.get("maxclients", 0)) or None,
-            "size": int(info.get("used_memory", 0)), "maxmem": int(info.get("maxmemory", 0)) or None,
-            "rejected": int(info.get("rejected_connections", 0))}
+        return err
+    try:
+        conns = int(info["connected_clients"])
+        maxclients = int(info.get("maxclients", 0)) or None
+        used = int(info.get("used_memory", 0))
+        maxmemory = int(info.get("maxmemory", 0)) or None
+        rejected = int(info.get("rejected_connections", 0))
+    except (ValueError, TypeError):
+        return err
+    return {"ok": True, "conns": conns, "max": maxclients, "size": used,
+            "maxmem": maxmemory, "rejected": rejected}
 
 
 def parse_mongo(out):
+    err = {"ok": False, "err": (out.strip().splitlines() or ["no answer"])[-1][:120]}
     try:
         d = json.loads(out.strip().splitlines()[-1])
     except (ValueError, IndexError):
-        return {"ok": False, "err": (out.strip().splitlines() or ["no answer"])[-1][:120]}
+        return err
+    if not isinstance(d, dict):
+        return err
     if "ping" in d:
         return {"ok": d["ping"] == 1, "note": "auth required - reachability only"}
-    return {"ok": True, "conns": d["c"], "max": d["m"], "size": int(d.get("size") or 0)}
+    try:
+        return {"ok": True, "conns": int(d["c"]), "max": int(d["m"]), "size": int(d.get("size") or 0)}
+    except (KeyError, TypeError, ValueError):
+        return err
 
 
 def db_probe(name, kind, cmd):
@@ -686,11 +895,12 @@ def db_targets():
             t.append((name, "mongo", ["docker", "exec", name, "sh", "-c",
                                       'exec $(command -v mongosh || echo mongo) --quiet --eval "$0"', MONGO_JS]))
     us = units()
-    if us.get("postgresql") == "active" and has("psql"):
+    if (us.get("postgresql") or {}).get("st") == "active" and has("psql"):
         t.append(("postgresql", "postgres", ["setpriv", "--reuid=postgres", "--regid=postgres", "--init-groups",
+                                             "--no-new-privs", "--inh-caps=-all", "--reset-env",
                                              "psql", "-h", "/var/run/postgresql", "-Atc", PG_SQL]))
     for u in ("redis-server", "redis"):
-        if us.get(u) == "active" and has("redis-cli"):
+        if (us.get(u) or {}).get("st") == "active" and has("redis-cli"):
             t.append((u, "redis", ["redis-cli", "INFO"]))
     return t
 
@@ -726,13 +936,20 @@ def rdap_expiry(domain):
     req = urllib.request.Request(f"https://rdap.org/domain/{domain}", headers={"Accept": "application/rdap+json", "User-Agent": "vpsbot-domain-check/1.0"})
     try:
         with urllib.request.urlopen(req, timeout=20) as r:
-            events = json.load(r).get("events", [])
+            data = json.load(r)
+        events = data.get("events", []) if isinstance(data, dict) else []
     except Exception:
         return None
+    if not isinstance(events, list):
+        return None
     for ev in events:
-        if ev.get("eventAction") == "expiration":
-            when = dt.datetime.strptime(ev["eventDate"][:19], "%Y-%m-%dT%H:%M:%S")
-            return {"days": (when - utcnow()).days, "expires": when.strftime("%Y-%m-%d")}
+        try:
+            if isinstance(ev, dict) and ev.get("eventAction") == "expiration":
+                raw = ev["eventDate"]
+                when = dt.datetime.strptime(str(raw)[:19], "%Y-%m-%dT%H:%M:%S")
+                return {"days": (when - utcnow()).days, "expires": when.strftime("%Y-%m-%d")}
+        except (KeyError, TypeError, ValueError, AttributeError):
+            continue                        # ignore malformed event, keep looking
     return None
 
 
@@ -761,23 +978,28 @@ def whois_expiry(domain):
 def domains(max_age_h=12):
     """Domain -> expiry; whois answers are cached so registries don't rate-limit us."""
     try:
-        cache = json.load(open(DOMAIN_CACHE))
+        with open(DOMAIN_CACHE) as f:
+            cache = json.load(f)
     except (OSError, ValueError):
         cache = {}
+    if not isinstance(cache, dict):
+        cache = {}
     names = domain_names()
-    stale = [d for d in names if time.time() - cache.get(d, {}).get("ts", 0) > max_age_h * 3600]
+    cached_ts = lambda d: (cache.get(d) or {}).get("ts", 0) if isinstance(cache.get(d), dict) else 0
+    stale = [d for d in names if time.time() - safe_float(cached_ts(d), 0) > max_age_h * 3600]
     with cf.ThreadPoolExecutor(4) as ex:
         for d, r in zip(stale, ex.map(whois_expiry, stale)):
             r["ts"] = time.time()
             cache[d] = r
-    os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
-    with open(DOMAIN_CACHE, "w") as f:
-        json.dump(cache, f)
+    atomic_write(DOMAIN_CACHE, json.dumps(cache))
     out = {}
     for d in names:
-        r = dict(cache[d])
+        r = dict(cache[d]) if isinstance(cache.get(d), dict) else {}
         if r.get("expires"):          # recompute days from the cached date
-            r["days"] = (dt.datetime.strptime(r["expires"], "%Y-%m-%d") - utcnow()).days
+            try:
+                r["days"] = (dt.datetime.strptime(r["expires"], "%Y-%m-%d") - utcnow()).days
+            except (TypeError, ValueError):
+                r["days"] = None
         out[d] = r
     return out
 
@@ -790,7 +1012,7 @@ def cmd_health():
     apps, cons, us = pm2_apps(), containers(), units()
     bad_apps = [k for k, v in apps.items() if v["status"] != "online"]
     bad_cons = [k for k, v in cons.items() if v["state"] != "running"]
-    bad_units = [k for k, v in us.items() if v != "active"]
+    bad_units = [k for k, v in us.items() if v["st"] != "active"]
     integ, blocked, pre, tmpx = integrity(), blocked_out_packets(), preload(), tmp_exec_files()
 
     issues = []
@@ -808,7 +1030,7 @@ def cmd_health():
     ok = lambda bad: "🔴" if bad else "🟢"
     threats = blocked or pre or tmpx
     lines = [
-        f"🖥 <b>{e(socket.gethostname())}</b>  ·  {'✅ All good' if not issues else f'⚠️ {len(issues)} issue(s)'}",
+        f"🖥 <b>{safe_text(socket.gethostname())}</b>  ·  {'✅ All good' if not issues else f'⚠️ {len(issues)} issue(s)'}",
         f"⏱ up {dur(up)}  ·  load {l1:.2f} {l5:.2f} {l15:.2f}  ·  {os.cpu_count()} CPU",
         "",
         "<b>Resources</b>",
@@ -829,7 +1051,7 @@ def cmd_health():
         f"{ok(threats)} Threats  ·  {'none found' if not threats else 'CHECK NOW'}",
     ]
     if issues:
-        lines += ["", "<b>⚠️ Issues</b>"] + [f"• {e(i)}" for i in issues]
+        lines += ["", "<b>⚠️ Issues</b>"] + [f"• {safe_text(i)}" for i in issues]
     more = ["/apps"] if apps else []
     more += ["/docker"] if cons else []
     lines += ["", "<i>" + "  ".join(more + ["/sites", "/security"]) + "</i>"]
@@ -843,7 +1065,7 @@ def cmd_apps():
     online = sum(v["status"] == "online" for v in apps.values())
     lines = [f"📦 <b>PM2 apps</b>  ·  {online}/{len(apps)} online"]
     for u in dict.fromkeys(k.split("/", 1)[0] for k in apps):
-        lines += ["", f"👤 <b>{e(u)}</b>"]
+        lines += ["", f"👤 <b>{safe_text(u)}</b>"]
         for key, v in apps.items():
             if not key.startswith(u + "/"):
                 continue
@@ -851,9 +1073,9 @@ def cmd_apps():
             if v["status"] == "online":
                 detail = f"up {dur(v['uptime'])} · {mb(v['mem'])} · cpu {v['cpu']}%"
                 detail += f" · ⚠️ {v['restarts']} restarts" if v["restarts"] else ""
-                lines += [f"🟢 <b>{e(name)}</b>", f"└ {e(detail)}"]
+                lines += [f"🟢 <b>{safe_text(name)}</b>", f"└ {safe_text(detail)}"]
             else:
-                lines += [f"🔴 <b>{e(name)}</b>", f"└ {e(v['status'])} · /logs {e(name)}"]
+                lines += [f"🔴 <b>{safe_text(name)}</b>", f"└ {safe_text(v['status'])} · /logs {safe_text(name)}"]
     return HTML + "\n".join(lines)
 
 
@@ -869,8 +1091,8 @@ def cmd_docker():
     running = sum(v["state"] == "running" for v in cons.values())
     lines = [f"🐳 <b>Docker</b>  ·  {running}/{len(cons)} running", ""]
     for name, v in sorted(cons.items()):
-        lines.append(f"{'🟢' if v['state'] == 'running' else '🔴'} <b>{e(name)}</b>")
-        lines.append(f"└ {e(v['status'])}" + (f" · {e(stats[name])}" if name in stats else ""))
+        lines.append(f"{'🟢' if v['state'] == 'running' else '🔴'} <b>{safe_text(name)}</b>")
+        lines.append(f"└ {safe_text(v['status'])}" + (f" · {safe_text(stats[name])}" if name in stats else ""))
     return HTML + "\n".join(lines)
 
 
@@ -882,18 +1104,18 @@ def cmd_sites():
     down = {h: s for h, s in here.items() if not site_ok(s["status"])}
     lines = [f"🌐 <b>Sites</b>  ·  {len(here) - len(down)}/{len(here)} up"]
     if down:
-        lines += ["", "<b>🔴 Down</b>"] + [f"🔴 {e(h)}  <code>{e(s['status'])}</code>" for h, s in down.items()]
+        lines += ["", "<b>🔴 Down</b>"] + [f"🔴 {safe_text(h)}  <code>{safe_text(s['status'])}</code>" for h, s in down.items()]
     if len(here) > len(down):
         lines += ["", "<b>Up</b>  <i>(status · response time · cert days)</i>"]
     for h, s in here.items():
         if h not in down:
             days = f" · {s['days']}d" if s["days"] is not None else ""
-            slow = "🐢 " if s.get("ms", 0) >= 2000 else ""
+            slow = "🐢 " if (s.get("ms") or 0) >= SITE_SLOW_MS else ""
             bad = " ⚠️ content" if s.get("content_ok") is False else ""
-            lines.append(f"🟢 {e(h)}  <code>{s['status']} · {slow}{s.get('ms', '?')}ms{days}</code>{bad}")
+            lines.append(f"🟢 {safe_text(h)}  <code>{safe_text(s['status'])} · {slow}{s.get('ms', '?')}ms{days}</code>{bad}")
     other = [h for h, s in res.items() if s["elsewhere"]]
     if other:
-        lines += ["", "<b>⚪ DNS not pointing here</b>"] + [f"⚪ {e(h)}" for h in other]
+        lines += ["", "<b>⚪ DNS not pointing here</b>"] + [f"⚪ {safe_text(h)}" for h in other]
     return HTML + "\n".join(lines)
 
 
@@ -907,10 +1129,10 @@ def cmd_certs():
     for title, pick in groups:
         sel = [(n, d) for n, d in certs if pick(d)]
         if sel:
-            lines += ["", f"<b>{title}</b>"] + [f"<code>{d:>3}d</code>  {e(n)}" for n, d in sel]
+            lines += ["", f"<b>{title}</b>"] + [f"<code>{d:>3}d</code>  {safe_text(n)}" for n, d in sel]
     t = sh(["systemctl", "list-timers", "certbot.timer", "--no-legend"]).split()
     if t:
-        lines += ["", f"<i>Auto-renew check: {e(' '.join(t[:3]))}</i>"]
+        lines += ["", f"<i>Auto-renew check: {safe_text(' '.join(t[:3]))}</i>"]
     return HTML + "\n".join(lines)
 
 
@@ -922,9 +1144,11 @@ def cmd_logs(name=None, n="30"):
         return f"Unknown log '{name}'. Names: " + ", ".join(sorted(src))
     n = max(1, min(int(n), 300))
     out = []
-    for label, path in src[name]:
+    for entry in src[name]:
+        label, path = entry[:2]
+        user = entry[2] if len(entry) > 2 else None
         out.append(f"── {label} (last {n}) ──")
-        out += tail(path, n)
+        out += tail(path, n, user)
     return redact("\n".join(out))
 
 
@@ -932,16 +1156,16 @@ def cmd_errors():
     out = []
     cutoff = time.time() - 86400
     for name, entries in sorted(log_sources().items()):
-        for label, path in entries:
+        for entry in entries:
+            label, path = entry[:2]
+            user = entry[2] if len(entry) > 2 else None
             if label != "stderr":
                 continue
-            try:
-                if os.path.getsize(path) == 0 or os.path.getmtime(path) < cutoff:
-                    continue
-            except OSError:
+            st = file_stat(path)
+            if not st or st[0] == 0 or st[1] < cutoff:
                 continue
-            out.append(f"── {name} (stderr, changed {dur(time.time() - os.path.getmtime(path))} ago) ──")
-            out += tail(path, 8)
+            out.append(redact(f"── {name} (stderr, changed {dur(time.time() - st[1])} ago) ──"))
+            out += tail(path, 8, user)
     if os.path.exists("/var/log/nginx/error.log"):
         out.append("── nginx error.log ──")
         out += tail("/var/log/nginx/error.log", 8)
@@ -953,7 +1177,7 @@ def cmd_errors():
 def cmd_top():
     by_cpu = sh(["ps", "-eo", "pid,user:12,%cpu,%mem,etime,comm", "--sort=-%cpu"]).splitlines()[:13]
     by_mem = sh(["ps", "-eo", "pid,user:12,%mem,rss,comm", "--sort=-rss"]).splitlines()[1:9]
-    return "By CPU\n" + "\n".join(by_cpu) + "\n\nBy memory\n" + "\n".join(by_mem)
+    return redact("By CPU\n" + "\n".join(by_cpu) + "\n\nBy memory\n" + "\n".join(by_mem))
 
 
 def cmd_disk():
@@ -962,7 +1186,7 @@ def cmd_disk():
         out += "\n\nDocker\n" + sh(["docker", "system", "df"]).strip()
     log_dirs = ["/var/log"] + [f"{u.pw_dir}/.pm2/logs" for u in pm2_users() if os.path.isdir(f"{u.pw_dir}/.pm2/logs")]
     out += "\n\nLogs\n" + sh(["du", "-sh", *log_dirs], timeout=30).strip()
-    return out
+    return redact(out)
 
 
 def cmd_net():
@@ -981,7 +1205,7 @@ def cmd_net():
             remote[ip] = remote.get(ip, 0) + 1
     lines.append(f"\nEstablished external connections: {sum(remote.values())}")
     lines += [f"  {c:>3}  {ip}" for ip, c in sorted(remote.items(), key=lambda x: -x[1])[:10]]
-    return "\n".join(lines)
+    return redact("\n".join(lines))
 
 
 def cmd_security():
@@ -1003,25 +1227,29 @@ def cmd_security():
     if BLOCKED_NETS:
         lines.append(f"{flag(blocked)} Packets to blocked IPs  ·  {blocked}")
     lines += [
-        f"{flag(pre)} ld.so.preload  ·  {e(pre) if pre else 'empty'}",
+        f"{flag(pre)} ld.so.preload  ·  {safe_text(pre) if pre else 'empty'}",
         f"{flag(tmpx)} Exec files in tmp  ·  {len(tmpx)}",
-        *[f"   ⚠️ <code>{e(p)}</code>" for p in tmpx[:10]],
+        *[f"   ⚠️ <code>{safe_text(p)}</code>" for p in tmpx[:10]],
         f"{flag(integ['files'])} Watched files  ·  {len(integ['files'])} changed",
-        *[f"   ⚠️ <code>{e(c)}</code>" for c in integ["files"][:15]],
+        *[f"   ⚠️ <code>{safe_text(c)}</code>" for c in integ["files"][:15]],
         f"{flag(integ['ports'])} New ports  ·  {len(integ['ports'])}",
-        *[f"   ⚠️ <code>{e(p)}</code>" for p in integ["ports"]],
+        *[f"   ⚠️ <code>{safe_text(p)}</code>" for p in integ["ports"]],
         "",
         f"<b>SSH (24h)</b>  ·  {len(accepted)} logins · {failed} failures"
         + (f" · {banned.group(1)} banned" if banned else ""),
-        *[f"<code>{e(a[:90])}</code>" for a in accepted[-6:]],
+        *[f"<code>{safe_text(a[:90])}</code>" for a in accepted[-6:]],
         "",
         f"<b>sudo (24h)</b>  ·  {len(sudo)} commands",
-        *[f"<code>{e(s[:90])}</code>" for s in sudo[-5:]],
+        *[f"<code>{safe_text(s[:90])}</code>" for s in sudo[-5:]],
     ]
     b = load_baseline()
     if b:
-        lines += ["", f"<i>Baseline from {dt.datetime.fromtimestamp(b['ts']):%Y-%m-%d %H:%M}</i>"]
-    return HTML + redact("\n".join(lines))
+        try:
+            stamp = dt.datetime.fromtimestamp(b["ts"])
+            lines += ["", f"<i>Baseline from {stamp:%Y-%m-%d %H:%M}</i>"]
+        except (KeyError, ValueError, OSError, OverflowError):
+            pass
+    return HTML + "\n".join(lines)
 
 
 def cmd_backup():
@@ -1029,19 +1257,21 @@ def cmd_backup():
         return HTML + ("💾 <b>Backup</b>\n\nNot configured. Set <code>BACKUP_LOG</code> and/or "
                        "<code>BACKUP_GLOB</code> in <code>/etc/vpsbot/config</code>.")
     files = backup_files()
-    fresh = bool(files) and time.time() - os.path.getmtime(files[-1]) < 26 * 3600
-    status = ("✅ newest file &lt; 26h old" if fresh else "⚠️ no backup in the last 26h") if BACKUP_GLOB else ""
-    lines = [f"💾 <b>{e(BACKUP_NAME)}</b>" + (f"  ·  {status}" if status else ""), ""]
-    if files:
+    st = file_stat(files[-1]) if files else None
+    age_h = f"{BACKUP_MAX_AGE_H:g}"
+    fresh = bool(st) and time.time() - st[1] < BACKUP_MAX_AGE_H * 3600
+    status = (f"✅ newest file &lt; {age_h}h old" if fresh else f"⚠️ no backup in the last {age_h}h") if BACKUP_GLOB else ""
+    lines = [f"💾 <b>{safe_text(BACKUP_NAME)}</b>" + (f"  ·  {status}" if status else ""), ""]
+    if files and st:
         p = files[-1]
-        lines += [f"Newest: <code>{e(os.path.basename(p))}</code>",
-                  f"└ {mb(os.path.getsize(p))} · {dur(time.time() - os.path.getmtime(p))} ago · {len(files)} kept locally"]
+        lines += [f"Newest: <code>{safe_text(os.path.basename(p))}</code>",
+                  f"└ {mb(st[0])} · {dur(time.time() - st[1])} ago · {len(files)} kept locally"]
     elif BACKUP_GLOB:
         lines.append("⚠️ No backup files match BACKUP_GLOB")
     if BACKUP_LOG:
         log_lines = [l for l in tail(BACKUP_LOG, 12) if l.strip()]
-        lines += ["", "<b>Last log lines</b>"] + [f"<code>{e(l[:90])}</code>" for l in log_lines[-6:]]
-    return HTML + redact("\n".join(lines))
+        lines += ["", "<b>Last log lines</b>"] + [f"<code>{safe_text(l[:90])}</code>" for l in log_lines[-6:]]
+    return HTML + "\n".join(lines)
 
 
 def cmd_traffic(minutes="60"):
@@ -1065,16 +1295,16 @@ def cmd_traffic(minutes="60"):
              f"<code>4xx {by(400, 500):>6}  5xx {by(500, 600):>6}</code>"
              + ("  🔴" if by(500, 600) and by(500, 600) >= 0.05 * n else ""),
              "", f"<b>Bots / scanners</b>  ·  {pct(bots)} bot user-agents · {len(scans)} probe requests"]
-    lines += [f"<code>{c:>5}  {e(ip)}</code>" for ip, c in top([r["ip"] for r in scans], 3)]
-    lines += ["", "<b>Top IPs</b>"] + [f"<code>{c:>5}  {e(ip)}</code>" for ip, c in top([r["ip"] for r in reqs], 6)]
-    lines += ["", "<b>Top paths</b>"] + [f"<code>{c:>5}  {e(p[:60])}</code>" for p, c in top([r["path"] for r in reqs], 6)]
+    lines += [f"<code>{c:>5}  {safe_text(ip)}</code>" for ip, c in top([r["ip"] for r in scans], 3)]
+    lines += ["", "<b>Top IPs</b>"] + [f"<code>{c:>5}  {safe_text(ip)}</code>" for ip, c in top([r["ip"] for r in reqs], 6)]
+    lines += ["", "<b>Top paths</b>"] + [f"<code>{c:>5}  {safe_text(p[:60])}</code>" for p, c in top([r["path"] for r in reqs], 6)]
     nf = [r["path"] for r in reqs if r["status"] == 404]
     if nf:
-        lines += ["", "<b>Top 404s</b>"] + [f"<code>{c:>5}  {e(p[:60])}</code>" for p, c in top(nf, 6)]
+        lines += ["", "<b>Top 404s</b>"] + [f"<code>{c:>5}  {safe_text(p[:60])}</code>" for p, c in top(nf, 6)]
     err = [f"{r['status']} {r['path']}" for r in reqs if r["status"] >= 500]
     if err:
-        lines += ["", "<b>5xx</b>"] + [f"<code>{c:>5}  {e(p[:60])}</code>" for p, c in top(err, 6)]
-    return HTML + redact("\n".join(lines))
+        lines += ["", "<b>5xx</b>"] + [f"<code>{c:>5}  {safe_text(p[:60])}</code>" for p, c in top(err, 6)]
+    return HTML + "\n".join(lines)
 
 
 def cmd_db():
@@ -1085,12 +1315,12 @@ def cmd_db():
     up = sum(r["ok"] for r in res.values())
     lines = [f"🗄 <b>Databases</b>  ·  {up}/{len(res)} reachable"]
     for name, r in sorted(res.items()):
-        lines += ["", f"{'🟢' if r['ok'] else '🔴'} {icon[r['kind']]} <b>{e(name)}</b>"]
+        lines += ["", f"{'🟢' if r['ok'] else '🔴'} {icon[r['kind']]} <b>{safe_text(name)}</b>"]
         if not r["ok"]:
-            lines.append(f"└ {e(r.get('err', 'unreachable'))}")
+            lines.append(f"└ {safe_text(r.get('err', 'unreachable'))}")
             continue
         if "conns" not in r:
-            lines.append(f"└ {e(r.get('note', 'ok'))}")
+            lines.append(f"└ {safe_text(r.get('note', 'ok'))}")
             continue
         conn = f"{r['conns']}/{r['max']}" if r.get("max") else str(r["conns"])
         detail = [f"{conn} connections"]
@@ -1116,10 +1346,10 @@ def cmd_domains():
         days = r["days"]
         dot = "🔴" if days < 30 else "🟡" if days < 60 else "🟢"
         state = "EXPIRED" if days < 0 else f"{days}d"
-        lines.append(f"{dot} <code>{state:>7}</code>  {e(d)}  <i>{e(r['expires'])}</i>")
+        lines.append(f"{dot} <code>{state:>7}</code>  {safe_text(d)}  <i>{safe_text(r['expires'])}</i>")
     unknown = [(d, r) for d, r in res.items() if r.get("days") is None]
     if unknown:
-        lines += ["", "<b>⚪ Unknown</b>"] + [f"⚪ {e(d)}  <i>{e(r.get('err', ''))}</i>" for d, r in unknown]
+        lines += ["", "<b>⚪ Unknown</b>"] + [f"⚪ {safe_text(d)}  <i>{safe_text(r.get('err', ''))}</i>" for d, r in unknown]
     return HTML + "\n".join(lines)
 
 
@@ -1128,6 +1358,7 @@ def cmd_domains():
 def cmd_check():
     integ = integrity()
     files = backup_files()
+    backup_stat = file_stat(files[-1]) if files else None
     rx, tx = net_bytes()
     d = disk()
     return json.dumps({
@@ -1141,7 +1372,7 @@ def cmd_check():
         "blocked_out": blocked_out_packets(), "preload": preload(), "tmp_exec": tmp_exec_files(),
         "ssh_logins": ssh_new_logins(),
         "certs_low": [f"{n} ({d}d)" for n, d in cert_list() if d < CERT_DAYS],
-        "backup_age_h": round((time.time() - os.path.getmtime(files[-1])) / 3600, 1) if files else None,
+        "backup_age_h": round((time.time() - backup_stat[1]) / 3600, 1) if backup_stat else None,
     })
 
 
@@ -1162,9 +1393,7 @@ def cmd_baseline():
         return "Refused: the baseline can only be reset by an admin on the server."
     os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
     data = {"ts": time.time(), "files": watched_files(), "ports": sorted(listening())}
-    with open(BASELINE, "w") as f:
-        json.dump(data, f)
-    os.chmod(BASELINE, 0o600)
+    atomic_write(BASELINE, json.dumps(data))
     return f"Baseline saved: {len(data['files'])} files, {len(data['ports'])} listening ports."
 
 
