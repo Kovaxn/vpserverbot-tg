@@ -1,4 +1,4 @@
-# vpsbot-central — КОНФИГ ХАБА (один бот на все серверы).
+# vpserverbot-tg — КОНФИГ ХАБА (один бот на все серверы).
 # Хранит список серверов и все настройки бота. После правок безопасных ключей:
 # sudo systemctl reload vpsbot; после смены серверов/токена/chat_id: sudo systemctl restart vpsbot
 #

@@ -1,5 +1,5 @@
 [Unit]
-Description=Telegram fleet monitor bot (read-only, vpsbot-central)
+Description=Telegram fleet monitor bot (read-only, vpserverbot-tg)
 After=network-online.target docker.service
 Wants=network-online.target
 

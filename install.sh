@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# vpsbot-central — install, update or remove the HUB (the one bot that watches all servers).
+# vpserverbot-tg — install, update or remove the HUB (the one bot that watches all servers).
 #
 #   curl -fsSL <raw-url>/install.sh | sudo bash
 #   sudo bash install.sh --uninstall
@@ -7,7 +7,7 @@
 # Re-running updates the code and keeps your token, cluster.conf and keys.
 # Monitored servers get the agent part instead:  sudo bash install-agent.sh --key-file ...
 set -euo pipefail
-REPO="${VPSBOT_REPO:-naffiziqbal/vpsbot-tg}"
+REPO="${VPSBOT_REPO:-Kovaxn/vpserverbot-tg}"
 REF="${VPSBOT_REF:-}"
 FILES=(bot.py vpsbot-query vpsbot-setup vpsbot.service config.example cluster.conf.example
        vpsbot-ssh-wrapper install-agent.sh SHA256SUMS)
@@ -176,7 +176,7 @@ fi
 cat <<EOF
 
 ════════════════════════════════════════════════════════════════════
-Central hub installed. Three steps left:
+vpserverbot-tg hub installed. Three steps left:
 
  1. Edit /etc/vpsbot/cluster.conf — add one [server:имя] section per server.
     The hub itself is already there: [server:hub] type = local.

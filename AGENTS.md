@@ -27,8 +27,8 @@ certificates, backups) and pushes alerts; all data collection is read-only.
 | Tests | `unittest` (`tests/`), stdlib only | runnable without installing dependencies |
 
 Upstream is `naffiziqbal/vpsbot-tg`; this working fork's `origin` is `Kovaxn/vpserverbot-tg`.
-Remote-install examples in `README.md` use the fork; `README-CENTRAL.md` warns that upstream lacks
-the new files.
+`install.sh` defaults `VPSBOT_REPO` to `Kovaxn/vpserverbot-tg`, so remote installs need only a pinned
+`VPSBOT_REF`; `README-CENTRAL.md` notes that upstream lacks the new files.
 
 ---
 

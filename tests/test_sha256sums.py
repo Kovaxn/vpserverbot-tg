@@ -1,5 +1,6 @@
 """The installer verifies SHA256SUMS; stale sums make every install/update fail."""
 import hashlib
+import re
 import unittest
 from pathlib import Path
 
@@ -25,6 +26,12 @@ class ChecksumTests(unittest.TestCase):
             self.assertTrue(path.is_file(), f"missing file: {name}")
             self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), digest,
                              f"stale hash for {name} — regenerate SHA256SUMS after editing installed files")
+
+    def test_installer_defaults_to_this_fork_and_downloads_the_manifest(self):
+        install = (ROOT / "install.sh").read_text(encoding="utf-8")
+        self.assertIn('REPO="${VPSBOT_REPO:-Kovaxn/vpserverbot-tg}"', install)
+        files = re.search(r"^FILES=\((.*?)\)", install, re.S | re.M).group(1).split()
+        self.assertEqual(set(files), EXPECTED_FILES | {"SHA256SUMS"})
 
 
 if __name__ == "__main__":

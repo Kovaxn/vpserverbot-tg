@@ -1,5 +1,5 @@
 #!/bin/sh
-# vpsbot-central — forced command for the hub's SSH key (installed by install-agent.sh).
+# vpserverbot-tg — forced command for the hub's SSH key (installed by install-agent.sh).
 #
 # The hub connects to this server as the system user `vpsbot`, whose login shell IS this
 # script, and whose authorized_keys line additionally carries command="...this script...".

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# vpsbot-central — agent install on a MONITORED server (not the hub). Run as root:
+# vpserverbot-tg — agent install on a MONITORED server (not the hub). Run as root:
 #
 #   sudo bash install-agent.sh --key-file hub_ed25519.pub [--hub-ip 203.0.113.10] [--uninstall]
 #

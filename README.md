@@ -1,4 +1,4 @@
-# vpsbot-tg
+# vpserverbot-tg
 
 A **read-only Telegram bot that watches your VPS**. Ask it for status (`/health`, `/logs`, `/sites`…)
 and it pushes alerts when something breaks — or when something looks like an intrusion.
@@ -10,11 +10,12 @@ One command to install, one token to paste. No dependencies beyond Python 3.8+.
 Recommended — install from a local checkout (the installer verifies `SHA256SUMS`):
 
 ```bash
-git clone https://github.com/Kovaxn/vpserverbot-tg && sudo ./vpsbot-tg/install.sh
+git clone https://github.com/Kovaxn/vpserverbot-tg && sudo ./vpserverbot-tg/install.sh
 ```
 
 For a remote install, pin an **immutable** commit/tag; mutable branches such as `main` are refused.
-The examples below point at this fork; replace the repository URL if you publish your own fork:
+The examples below point at this fork; if you publish your own fork, replace the URL and pass
+`VPSBOT_REPO=<user>/<repo>` to the installer:
 
 ```bash
 REF=<full-40-char-commit-sha-or-vX.Y.Z-tag>   # e.g. v1.0.0
